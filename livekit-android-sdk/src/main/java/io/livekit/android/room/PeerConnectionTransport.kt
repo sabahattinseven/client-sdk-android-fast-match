@@ -31,7 +31,9 @@ import io.livekit.android.room.util.setLocalDescription
 import io.livekit.android.room.util.setRemoteDescription
 import io.livekit.android.util.Either
 import io.livekit.android.util.LKLog
+import io.livekit.android.util.TimeoutException
 import io.livekit.android.util.debounce
+import io.livekit.android.util.withDeadline
 import io.livekit.android.webrtc.SdpExt
 import io.livekit.android.webrtc.SdpFmtp
 import io.livekit.android.webrtc.getExts
@@ -40,6 +42,7 @@ import io.livekit.android.webrtc.getMsid
 import io.livekit.android.webrtc.getRtps
 import io.livekit.android.webrtc.isConnected
 import io.livekit.android.webrtc.peerconnection.RTCThreadToken
+import io.livekit.android.webrtc.peerconnection.RTC_EXECUTOR_THREADNAME_PREFIX
 import io.livekit.android.webrtc.peerconnection.executeBlockingOnRTCThread
 import io.livekit.android.webrtc.peerconnection.launchBlockingOnRTCThread
 import kotlinx.coroutines.CoroutineDispatcher
@@ -360,6 +363,35 @@ constructor(
             peerConnection.dispose()
         }
         coroutineScope.cancel()
+    }
+
+    /**
+     * Drops a debounced offer that has not started yet and waits (bounded) for one
+     * already in flight to finish its native createOffer/setLocalDescription. Must
+     * run before [close].
+     *
+     * Offers run in this transport's own scope, which the engine's teardown drain
+     * does not cover, and their RTC-thread block releases the RTC thread while
+     * awaiting each native callback — so [close] could otherwise dispose the peer
+     * connection underneath a pending SDP operation, the network-thread SIGABRT the
+     * engine drain exists to prevent. Unpublishing right before disconnecting (which
+     * triggers renegotiation) hits this window on every call.
+     *
+     * Skips the wait on the RTC thread: the in-flight offer resumes there, so
+     * waiting could only time out.
+     */
+    suspend fun drainPendingOffer(timeout: Duration) {
+        coroutineScope.cancel()
+        if (Thread.currentThread().name.startsWith(RTC_EXECUTOR_THREADNAME_PREFIX)) {
+            return
+        }
+        try {
+            withDeadline(timeout) {
+                offerLock.withLock { }
+            }
+        } catch (e: TimeoutException) {
+            LKLog.w(e) { "Timed out waiting for an in-flight offer to finish before teardown." }
+        }
     }
 
     fun updateRTCConfig(config: RTCConfiguration) {

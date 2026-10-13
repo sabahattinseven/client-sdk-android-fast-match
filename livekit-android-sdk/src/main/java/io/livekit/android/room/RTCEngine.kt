@@ -584,6 +584,11 @@ internal constructor(
     }
 
     private fun closeResources(reason: String) {
+        // Publisher offers run in the transport's own scope, outside drainInFlightJobs.
+        // Must happen off the RTC thread, before the dispose below claims it.
+        runBlocking {
+            publisher?.drainPendingOffer(TEARDOWN_DRAIN_TIMEOUT)
+        }
         executeBlockingOnRTCThread(rtcThreadToken) {
             runBlocking {
                 configurationLock.withLock {
