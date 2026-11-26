@@ -427,11 +427,19 @@ internal constructor(
                     publisherObserver,
                 )
                 subscriber?.close()
-                subscriber = pctFactory.create(
-                    rtcConfig,
-                    subscriberObserver,
-                    null,
-                )
+                subscriber = try {
+                    pctFactory.create(
+                        rtcConfig,
+                        subscriberObserver,
+                        null,
+                    )
+                } catch (e: Exception) {
+                    // A publisher without its subscriber is never used; release its native
+                    // PeerConnection now instead of leaving it for a later teardown.
+                    publisher?.close()
+                    publisher = null
+                    throw e
+                }
 
                 val connectionStateListener: PeerConnectionStateListener = { newState ->
                     LKLog.v { "onIceConnection new state: $newState" }

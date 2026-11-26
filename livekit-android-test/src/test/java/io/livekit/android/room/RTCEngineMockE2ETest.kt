@@ -18,6 +18,7 @@ package io.livekit.android.room
 
 import com.google.protobuf.ByteString
 import io.livekit.android.ConnectOptions
+import io.livekit.android.RoomOptions
 import io.livekit.android.events.RoomEvent
 import io.livekit.android.room.track.TrackException
 import io.livekit.android.test.MockE2ETest
@@ -43,6 +44,7 @@ import kotlinx.coroutines.test.runCurrent
 import livekit.LivekitModels
 import livekit.LivekitModels.DataPacket
 import livekit.LivekitRtc
+import livekit.org.webrtc.MockPeerConnectionFactory
 import livekit.org.webrtc.PeerConnection
 import livekit.org.webrtc.RTCStatsReport
 import org.junit.Assert
@@ -155,6 +157,23 @@ class RTCEngineMockE2ETest : MockE2ETest() {
         val subPeerConnection = getSubscriberPeerConnection()
 
         assertEquals(sentIceServers, subPeerConnection.rtcConfig.iceServers)
+    }
+
+    @Test
+    fun closesPublisherWhenSubscriberCreationFails() = runTest {
+        val factory = component.peerConnectionFactory() as MockPeerConnectionFactory
+        factory.peerConnectionLimit = 1
+
+        // Joins on the engine directly, so that no room-level cleanup closes the publisher.
+        val joinJob = async {
+            runCatching { rtcEngine.join(TestData.EXAMPLE_URL, "token", ConnectOptions(), RoomOptions()) }
+        }
+        wsFactory.listener.onOpen(wsFactory.ws, createOpenResponse(wsFactory.request))
+        simulateMessageFromServer(TestData.JOIN)
+
+        assertTrue(joinJob.await().isFailure)
+        val publisher = factory.peerConnections.single()
+        assertEquals(PeerConnection.IceConnectionState.CLOSED, publisher.iceConnectionState())
     }
 
     @Test
