@@ -18,8 +18,10 @@ package io.livekit.android.room
 
 import com.google.protobuf.ByteString
 import io.livekit.android.ConnectOptions
+import io.livekit.android.events.RoomEvent
 import io.livekit.android.room.track.TrackException
 import io.livekit.android.test.MockE2ETest
+import io.livekit.android.test.events.EventCollector
 import io.livekit.android.test.events.FlowCollector
 import io.livekit.android.test.mock.MockDataChannel
 import io.livekit.android.test.mock.MockPeerConnection
@@ -61,6 +63,36 @@ class RTCEngineMockE2ETest : MockE2ETest() {
     @Before
     fun setupRTCEngine() {
         rtcEngine = component.rtcEngine()
+    }
+
+    @Test
+    fun onlyTheCallThatClosesReportsHavingClosed() = runTest {
+        connect()
+
+        assertTrue(rtcEngine.close())
+        assertFalse(rtcEngine.close())
+    }
+
+    /**
+     * While a room switch or a disconnect is tearing the engine down, a Leave from the session
+     * being left can still arrive. It must not be turned into a disconnect of its own.
+     */
+    @Test
+    fun leaveOnAnAlreadyClosedEngineDoesNotDisconnectTheRoom() = runTest {
+        connect()
+        rtcEngine.close()
+        val collector = EventCollector(room.events, coroutineRule.scope)
+
+        rtcEngine.onLeave(
+            with(LivekitRtc.LeaveRequest.newBuilder()) {
+                action = LivekitRtc.LeaveRequest.Action.DISCONNECT
+                reason = LivekitModels.DisconnectReason.SERVER_SHUTDOWN
+                build()
+            },
+        )
+        advanceUntilIdle()
+
+        assertTrue(collector.stopCollecting().none { it is RoomEvent.Disconnected })
     }
 
     @Test

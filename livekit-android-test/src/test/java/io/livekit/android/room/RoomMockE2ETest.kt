@@ -39,11 +39,15 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceUntilIdle
 import livekit.LivekitRtc
 import org.junit.Assert
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.mockito.Mockito
@@ -500,5 +504,32 @@ class RoomMockE2ETest : MockE2ETest() {
         room.disconnect()
         connect()
         assertEquals(room.state, Room.State.CONNECTED)
+    }
+
+    /**
+     * The engine can only be closed once its join has returned. A disconnect that lands
+     * before that must still leave nothing behind for a late join response to bring to life.
+     */
+    @Test
+    fun disconnectDuringConnectLeavesNoSessionBehind() = runTest {
+        val job = coroutineRule.scope.launch {
+            runCatching { room.connect(url = TestData.EXAMPLE_URL, token = "token") }
+        }
+        room::state.flow.takeWhile { it != Room.State.CONNECTING }.collect()
+        val abandonedSocket = wsFactory.ws
+
+        room.disconnect()
+        job.join()
+
+        assertTrue(abandonedSocket.isClosed)
+        // The join response of the abandoned attempt arrives late.
+        wsFactory.listener.onOpen(abandonedSocket, createOpenResponse(wsFactory.request))
+        wsFactory.listener.onMessage(abandonedSocket, TestData.JOIN.toOkioByteString())
+        advanceUntilIdle()
+        assertEquals(Room.State.DISCONNECTED, room.state)
+
+        // And the room connects normally afterwards.
+        connect()
+        assertEquals(Room.State.CONNECTED, room.state)
     }
 }

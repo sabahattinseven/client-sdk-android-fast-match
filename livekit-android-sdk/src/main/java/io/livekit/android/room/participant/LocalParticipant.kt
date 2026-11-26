@@ -1069,9 +1069,13 @@ internal constructor(
             // the SDP m-sections for reuse. Limited to video, where this leak is significant.
             if (track is LocalVideoTrack) {
                 engine.stopTransceivers(listOfNotNull(track.transceiver) + track.simulcastTransceivers)
-                track.transceiver = null
-                track.clearSimulcastCodecs()
             }
+        }
+        if (track is LocalVideoTrack) {
+            // Also when the connection is already gone: the transceivers died with it, and a
+            // retained track must not carry them into its next publish.
+            track.transceiver = null
+            track.clearSimulcastCodecs()
         }
         if (track is LocalAudioTrack) {
             track.recorderGate.release(track)

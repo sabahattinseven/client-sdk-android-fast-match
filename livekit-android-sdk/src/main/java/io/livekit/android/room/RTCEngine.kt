@@ -67,6 +67,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
@@ -252,6 +253,11 @@ internal constructor(
      */
     private val negotiatePublisherMutex = Mutex()
 
+    /**
+     * Serializes [close] against itself and against the start of a new session in [join].
+     */
+    private val sessionLifecycleLock = Any()
+
     init {
         client.listener = this
     }
@@ -262,12 +268,20 @@ internal constructor(
         options: ConnectOptions,
         roomOptions: RoomOptions,
     ): JoinResponse {
-        coroutineScope.close()
-        coroutineScope = CloseableCoroutineScope(SupervisorJob() + ioDispatcher)
-        sessionUrl = url
-        sessionToken = token
-        connectOptions = options
-        lastRoomOptions = roomOptions
+        if (publisher != null || subscriber != null) {
+            // A previous attempt was abandoned after it had built its peer connections. They
+            // belong to another session and must not be picked up by this one.
+            LKLog.w { "Found a transport left over from an abandoned connection attempt, closing it." }
+            closeResources("Stale transport")
+        }
+        synchronized(sessionLifecycleLock) {
+            coroutineScope.close()
+            coroutineScope = CloseableCoroutineScope(SupervisorJob() + ioDispatcher)
+            sessionUrl = url
+            sessionToken = token
+            connectOptions = options
+            lastRoomOptions = roomOptions
+        }
         return joinImpl(url, token, options, roomOptions)
     }
 
@@ -337,14 +351,19 @@ internal constructor(
         LKLog.v { "Switching session to new room" }
         // Suppress reconnect attempts while the old transport is torn down, and wait
         // for any in-flight reconnect to fully unwind before touching the transport.
+        //
+        // The reconnect job is cancelled before the engine is marked closed: seeing the
+        // closed flag it would give up and fall through to its failure tail.
+        val reconnectJob = reconnectingJob
+        reconnectJob?.cancel()
         isClosed = true
         try {
-            reconnectingJob?.let {
-                it.cancel()
-                it.join()
-            }
+            reconnectJob?.join()
             reconnectingJob = null
             fullReconnectOnNext = false
+            // Tell the old room right away: closing the socket alone leaves the old peer
+            // looking at a participant the server still waits for.
+            client.sendLeave()
             endSignalSession()
             abortPendingPublishTracks()
             val oldScope = coroutineScope
@@ -366,6 +385,9 @@ internal constructor(
             // CONNECTED -> CONNECTING has no delegate side effects; going through
             // DISCONNECTED would trigger an automatic reconnect.
             connectionState = ConnectionState.CONNECTING
+            // The teardown above blocks without observing cancellation. A switch replaced
+            // in the meantime must not go on to open a connection nobody owns.
+            currentCoroutineContext().ensureActive()
             return joinImpl(url, token, options, roomOptions)
         } catch (e: Throwable) {
             // joinImpl resets isClosed only on success; restore closability so a
@@ -549,39 +571,52 @@ internal constructor(
         client.sendUpdateLocalAudioTrack(sid, features)
     }
 
-    fun close(reason: String = "Normal Closure") {
-        if (isClosed) {
-            return
-        }
-        LKLog.v { "Close - $reason" }
-        isClosed = true
-        val reconnectJob = reconnectingJob
-        reconnectJob?.cancel()
-        reconnectingJob = null
-        val oldScope = coroutineScope
-        oldScope.close()
-        // Excluding the reconnect job: reconnect failure calls close() from
-        // within it, and joining it here would self-deadlock.
-        runBlocking {
-            drainInFlightJobs(oldScope, excluding = reconnectJob)
-        }
-        hasPublished = false
-        connectStartedAtMs = null
-        sessionUrl = null
-        sessionToken = null
-        connectOptions = null
-        lastRoomOptions = null
-        participantSid = null
-        regionUrlProvider = null
-        endSignalSession()
-        abortPendingPublishTracks()
-        closeResources(reason)
-        connectionState = ConnectionState.DISCONNECTED
+    /**
+     * Closes the current session.
+     *
+     * Exclusive: a caller arriving while another close is tearing the session down waits for
+     * it to finish, so that by the time any close() returns the old session is fully gone and
+     * a following [join] cannot be torn down by a teardown still in flight.
+     *
+     * @return whether this call closed the session. False when it was already closed, in which
+     * case whoever closed it is the one to report the disconnect.
+     */
+    fun close(reason: String = "Normal Closure"): Boolean {
+        synchronized(sessionLifecycleLock) {
+            if (isClosed) {
+                return false
+            }
+            LKLog.v { "Close - $reason" }
+            isClosed = true
+            val reconnectJob = reconnectingJob
+            reconnectJob?.cancel()
+            reconnectingJob = null
+            val oldScope = coroutineScope
+            oldScope.close()
+            // Excluding the reconnect job: reconnect failure calls close() from
+            // within it, and joining it here would self-deadlock.
+            runBlocking {
+                drainInFlightJobs(oldScope, excluding = reconnectJob)
+            }
+            hasPublished = false
+            connectStartedAtMs = null
+            sessionUrl = null
+            sessionToken = null
+            connectOptions = null
+            lastRoomOptions = null
+            participantSid = null
+            regionUrlProvider = null
+            endSignalSession()
+            abortPendingPublishTracks()
+            closeResources(reason)
+            connectionState = ConnectionState.DISCONNECTED
 
-        synchronized(reliableStateLock) {
-            reliableDataSequence = 1
-            reliableMessageBuffer.clear()
-            reliableReceivedState.clear()
+            synchronized(reliableStateLock) {
+                reliableDataSequence = 1
+                reliableMessageBuffer.clear()
+                reliableReceivedState.clear()
+            }
+            return true
         }
     }
 
@@ -658,10 +693,13 @@ internal constructor(
      * executing crashes on the webrtc network thread. Bounded so teardown can
      * never hang on a native operation that fails to complete.
      */
-    private suspend fun drainInFlightJobs(scope: CloseableCoroutineScope, excluding: Job?) {
+    private suspend fun drainInFlightJobs(scope: CloseableCoroutineScope, excluding: Job?, cancelFirst: Boolean = false) {
         val inFlight = scope.coroutineContext.job.children.filter { it !== excluding }.toList()
         if (inFlight.isEmpty()) {
             return
+        }
+        if (cancelFirst) {
+            inFlight.forEach { it.cancel() }
         }
         try {
             withDeadline(TEARDOWN_DRAIN_TIMEOUT) {
@@ -754,6 +792,11 @@ internal constructor(
                     }
                     connectionState = ConnectionState.RECONNECTING
                     try {
+                        // Same reason as in close(): a server offer still applying its SDP
+                        // must not have its peer connection disposed underneath it. The scope
+                        // stays open here because this job lives in it, so the old session's
+                        // other work is cancelled job by job instead.
+                        drainInFlightJobs(coroutineScope, excluding = coroutineContext.job, cancelFirst = true)
                         closeResources("Full Reconnecting")
                         listener?.onFullReconnecting()
                         joinImpl(url!!, token, connectOptions, lastRoomOptions ?: RoomOptions())
@@ -861,8 +904,11 @@ internal constructor(
                 }
             }
 
-            close("Failed reconnecting")
-            listener?.onEngineDisconnected(DisconnectReason.UNKNOWN_REASON)
+            // Reached with the engine already closed when the loop above gave up because of
+            // it; then the closer owns the outcome.
+            if (close("Failed reconnecting")) {
+                listener?.onEngineDisconnected(DisconnectReason.UNKNOWN_REASON)
+            }
         }
 
         reconnectingJob = job
@@ -1405,9 +1451,12 @@ internal constructor(
             }
 
             else -> {
-                close()
-                val disconnectReason = leave.reason.convert()
-                listener?.onEngineDisconnected(disconnectReason)
+                // An engine that is already closed is being torn down or switched by someone
+                // else; a late Leave from the session it is leaving must not disconnect them.
+                if (close()) {
+                    val disconnectReason = leave.reason.convert()
+                    listener?.onEngineDisconnected(disconnectReason)
+                }
             }
         }
     }

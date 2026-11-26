@@ -657,6 +657,8 @@ constructor(
             startMetricsCollection()
         }
 
+        this@Room.connectJob = connectJob
+
         val outerHandler = coroutineContext.job.invokeOnCompletion { cause ->
             // Cancel connect job if invoking coroutine is cancelled.
             if (cause is CancellationException) {
@@ -691,6 +693,9 @@ constructor(
     }
 
     private var switchJob: Job? = null
+
+    @Volatile
+    private var connectJob: Job? = null
 
     private var metricsJob: Job? = null
 
@@ -1250,6 +1255,14 @@ constructor(
                     it.cancel()
                     it.join()
                 }
+                // Likewise for an initial connect still in flight. The engine only becomes
+                // closable once its join has returned, so a join response landing after the
+                // close below would otherwise build a live session on a disconnected room.
+                // Same invariant as above: never reached from the connect job's own stack.
+                connectJob?.let {
+                    it.cancel()
+                    it.join()
+                }
             }
             stateLock.withLock {
                 if (state == State.DISCONNECTED) {
@@ -1266,8 +1279,15 @@ constructor(
                 stopMetricsCollection()
 
                 state = State.DISCONNECTED
-                cleanupRoom()
+                // The peer connections go down before the local tracks are unpublished, so
+                // that cleanup does bookkeeping only. Unpublishing first would remove tracks
+                // and stop transceivers on a live publisher, starting a renegotiation of a
+                // connection that is disposed a moment later.
+                e2eeManager?.dispose()
+                e2eeManager = null
+                cleanupRemoteParticipantsAndRoomInfo()
                 engine.close()
+                localParticipant.cleanup()
 
                 localParticipant.dispose()
 
@@ -1276,16 +1296,6 @@ constructor(
                 coroutineScope.cancel()
             }
         }
-    }
-
-    /**
-     * Removes all participants and tracks from the room.
-     */
-    private fun cleanupRoom() {
-        e2eeManager?.dispose()
-        e2eeManager = null
-        localParticipant.cleanup()
-        cleanupRemoteParticipantsAndRoomInfo()
     }
 
     /**
