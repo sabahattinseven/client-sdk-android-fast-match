@@ -44,6 +44,7 @@ import livekit.LivekitModels
 import livekit.LivekitModels.DataPacket
 import livekit.LivekitRtc
 import livekit.org.webrtc.PeerConnection
+import livekit.org.webrtc.RTCStatsReport
 import org.junit.Assert
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -53,6 +54,7 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import kotlin.concurrent.thread
 
 @ExperimentalCoroutinesApi
 @RunWith(RobolectricTestRunner::class)
@@ -63,6 +65,44 @@ class RTCEngineMockE2ETest : MockE2ETest() {
     @Before
     fun setupRTCEngine() {
         rtcEngine = component.rtcEngine()
+    }
+
+    /**
+     * A stats request an app issued is invisible to the SDK's own teardown bookkeeping, and a
+     * native request completing against a disposed peer connection crashes. The peer
+     * connection must outlive every request that is still in flight.
+     */
+    @Test
+    fun peerConnectionIsNotDisposedUnderAStatsRequestInFlight() = runTest {
+        connect()
+        val subscriber = getSubscriberPeerConnection()
+        subscriber.holdStats = true
+        var delivered = false
+        rtcEngine.getSubscriberRTCStats { delivered = true }
+
+        var disposedWhenDelivered: Boolean? = null
+        val delivery = thread {
+            Thread.sleep(150)
+            disposedWhenDelivered = subscriber.isDisposed
+            subscriber.deliverHeldStats()
+        }
+        room.disconnect()
+        delivery.join()
+
+        assertTrue(delivered)
+        assertEquals(false, disposedWhenDelivered)
+        assertTrue(subscriber.isDisposed)
+    }
+
+    @Test
+    fun statsRequestedAfterDisconnectGetAnEmptyReport() = runTest {
+        connect()
+        room.disconnect()
+
+        var report: RTCStatsReport? = null
+        rtcEngine.getSubscriberRTCStats { report = it }
+
+        assertEquals(0, report?.statsMap?.size)
     }
 
     @Test

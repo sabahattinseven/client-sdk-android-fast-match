@@ -49,6 +49,9 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -58,8 +61,11 @@ import livekit.org.webrtc.PeerConnection
 import livekit.org.webrtc.PeerConnection.RTCConfiguration
 import livekit.org.webrtc.PeerConnection.SignalingState
 import livekit.org.webrtc.PeerConnectionFactory
+import livekit.org.webrtc.RTCStatsCollectorCallback
+import livekit.org.webrtc.RTCStatsReport
 import livekit.org.webrtc.RtpTransceiver
 import livekit.org.webrtc.SessionDescription
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import javax.inject.Named
@@ -99,7 +105,13 @@ constructor(
 
     private var renegotiate = false
 
-    private val trackBitrates = mutableMapOf<TrackBitrateInfoKey, TrackBitrateInfo>()
+    // Written by publishes, which run concurrently for audio and video, and read on the RTC
+    // thread while an offer is munged.
+    private val trackBitrates = ConcurrentHashMap<TrackBitrateInfoKey, TrackBitrateInfo>()
+
+    // An offer that was set as the local description but not handed to the listener yet. Only
+    // ever left set if the offer was interrupted in between; guarded by offerLock.
+    private var unsentOffer: Pair<SessionDescription, Int>? = null
 
     // x-google-start-bitrate is a connection-level BWE hint in libwebrtc. Keep it
     // available through data-channel/audio-only offers and consume it only after a
@@ -117,6 +129,12 @@ constructor(
     private var isClosed = AtomicBoolean(false)
 
     private val latestOfferId = AtomicInteger(0)
+
+    // Stats requests whose native callback has not fired yet, see drainStats.
+    private val statsInFlight = MutableStateFlow(0)
+
+    @Volatile
+    private var statsClosed = false
 
     interface Listener {
         fun onOffer(sd: SessionDescription, offerId: Int)
@@ -178,6 +196,17 @@ constructor(
                 return
             }
 
+            unsentOffer?.let { (sdp, id) ->
+                // The peer connection is waiting for the answer to this offer, so nothing else
+                // can be negotiated until it has gone out. The request being served gets its
+                // own offer once that answer arrives.
+                LKLog.w { "Sending offer $id that was applied locally but never sent." }
+                unsentOffer = null
+                renegotiate = true
+                listener.onOffer(sdp, id)
+                return
+            }
+
             var offerId = -1
             var finalSdp: SessionDescription? = null
 
@@ -222,52 +251,65 @@ constructor(
                 if (isClosed()) {
                     return@launchRTCIfNotClosed
                 }
-                // munge sdp
-                val sdpDescription = sdpFactory.createSessionDescription(sdpOffer.description)
+                // Munge the sdp. A failure here must cost the munging, not the offer.
+                var connectionStartBitrate: Long? = null
 
-                val mediaDescs = sdpDescription.getMediaDescriptions(true)
-                    .filterIsInstance<MediaDescription>()
-                // The publisher PeerConnection may negotiate before any video is published
-                // (for example, data channel only or audio first). Those offers should not
-                // consume the video start hint. When the first video offer is created, use
-                // one connection-level value across all video m-sections so libwebrtc's
-                // last-writer-wins handling cannot depend on SDP m-section order.
-                val setupCompleted = connectionSetupTime != null
-                val connectionSetupTime = connectionSetupTimeForOffer()
-                val connectionStartBitrate = if (!hasAppliedVideoStartBitrate) {
-                    computeConnectionStartBitrate(mediaDescs, trackBitrates, connectionSetupTime)
-                } else {
-                    null
-                }
-                if (connectionStartBitrate != null) {
-                    LKLog.i {
-                        "Applying x-google-start-bitrate=$connectionStartBitrate kbps " +
-                            "(connection setup ${connectionSetupTime?.inWholeMilliseconds} ms" +
-                            "${if (setupCompleted) "" else ", still connecting"})"
+                @Suppress("TooGenericExceptionCaught")
+                val mungedDescription = try {
+                    val sdpDescription = sdpFactory.createSessionDescription(sdpOffer.description)
+
+                    val mediaDescs = sdpDescription.getMediaDescriptions(true)
+                        .filterIsInstance<MediaDescription>()
+                    // The publisher PeerConnection may negotiate before any video is published
+                    // (for example, data channel only or audio first). Those offers should not
+                    // consume the video start hint. When the first video offer is created, use
+                    // one connection-level value across all video m-sections so libwebrtc's
+                    // last-writer-wins handling cannot depend on SDP m-section order.
+                    val setupCompleted = connectionSetupTime != null
+                    val connectionSetupTime = connectionSetupTimeForOffer()
+                    connectionStartBitrate = if (!hasAppliedVideoStartBitrate) {
+                        computeConnectionStartBitrate(mediaDescs, trackBitrates, connectionSetupTime)
+                    } else {
+                        null
                     }
-                }
-                for (mediaDesc in mediaDescs) {
-                    if (mediaDesc.media.mediaType == "audio") {
-                        // TODO
-                    } else if (mediaDesc.media.mediaType == "video") {
-                        ensureVideoDDExtensionForSVC(mediaDesc)
-                        ensureCodecBitrates(
-                            mediaDesc,
-                            trackBitrates = trackBitrates,
-                            connectionStartBitrate = connectionStartBitrate,
-                        )
+                    if (connectionStartBitrate != null) {
+                        LKLog.i {
+                            "Applying x-google-start-bitrate=$connectionStartBitrate kbps " +
+                                "(connection setup ${connectionSetupTime?.inWholeMilliseconds} ms" +
+                                "${if (setupCompleted) "" else ", still connecting"})"
+                        }
                     }
+                    for (mediaDesc in mediaDescs) {
+                        if (mediaDesc.media.mediaType == "audio") {
+                            // TODO
+                        } else if (mediaDesc.media.mediaType == "video") {
+                            ensureVideoDDExtensionForSVC(mediaDesc)
+                            ensureCodecBitrates(
+                                mediaDesc,
+                                trackBitrates = trackBitrates,
+                                connectionStartBitrate = connectionStartBitrate,
+                            )
+                        }
+                    }
+                    sdpDescription.toString()
+                } catch (e: Exception) {
+                    LKLog.w(e) { "Could not munge the offer, sending it unmodified." }
+                    connectionStartBitrate = null
+                    sdpOffer.description
                 }
-                val mungedDescription = sdpDescription.toString()
                 finalSdp = setMungedSdp(sdpOffer, mungedDescription)
                 // setMungedSdp may fall back to the original SDP. Only mark the one-shot
                 // hint as used after the SDP with the hint is accepted locally.
                 if (connectionStartBitrate != null && finalSdp?.description == mungedDescription) {
                     hasAppliedVideoStartBitrate = true
                 }
+                if (peerConnection.signalingState() == SignalingState.HAVE_LOCAL_OFFER) {
+                    unsentOffer = finalSdp?.let { it to offerId }
+                }
             }
 
             finalSdp?.let { sdp ->
+                unsentOffer = null
                 val currentOfferId = latestOfferId.get()
                 if (offerId < 0) {
                     LKLog.w { "createAndSendOffer: invalid offer id?" }
@@ -391,6 +433,62 @@ constructor(
             }
         } catch (e: TimeoutException) {
             LKLog.w(e) { "Timed out waiting for an in-flight offer to finish before teardown." }
+        }
+    }
+
+    /**
+     * Requests stats through [request], tracking the request until its callback fires. Delivers
+     * an empty report instead once the transport is closing or closed.
+     */
+    suspend fun requestStats(
+        callback: RTCStatsCollectorCallback,
+        request: PeerConnection.(RTCStatsCollectorCallback) -> Unit,
+    ) {
+        val issued = launchRTCIfNotClosed {
+            if (statsClosed) {
+                return@launchRTCIfNotClosed false
+            }
+            statsInFlight.update { it + 1 }
+            val settled = AtomicBoolean(false)
+            fun settle() {
+                if (settled.compareAndSet(false, true)) {
+                    statsInFlight.update { it - 1 }
+                }
+            }
+            val tracked = RTCStatsCollectorCallback { report ->
+                // Before the app's callback, so slow app code cannot hold up a teardown.
+                settle()
+                callback.onStatsDelivered(report)
+            }
+            try {
+                peerConnection.request(tracked)
+            } catch (e: IllegalStateException) {
+                // The sender or receiver the stats were asked for is already gone.
+                LKLog.d(e) { "Stats request could not be issued." }
+                settle()
+                return@launchRTCIfNotClosed false
+            }
+            true
+        } ?: false
+        if (!issued) {
+            callback.onStatsDelivered(RTCStatsReport(0, emptyMap()))
+        }
+    }
+
+    /**
+     * Refuses further stats requests and waits (bounded) for the ones in flight to deliver.
+     * Must run before [close]: a native stats request completing against a disposed peer
+     * connection crashes on libwebrtc's network thread. This covers the app's own polling as
+     * well, which nothing else in the SDK can see or stop.
+     */
+    suspend fun drainStats(timeout: Duration) {
+        statsClosed = true
+        try {
+            withDeadline(timeout) {
+                statsInFlight.first { it == 0 }
+            }
+        } catch (e: TimeoutException) {
+            LKLog.w(e) { "Timed out waiting for in-flight stats requests before teardown." }
         }
     }
 

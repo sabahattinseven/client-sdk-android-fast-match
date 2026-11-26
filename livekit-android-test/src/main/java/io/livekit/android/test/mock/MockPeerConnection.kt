@@ -205,7 +205,30 @@ class MockPeerConnection(
         return true
     }
 
+    /**
+     * When set, stats requests stay unanswered until [deliverHeldStats], like a native request
+     * that is still being collected.
+     */
+    @Volatile
+    var holdStats = false
+    private val heldStatsCallbacks = mutableListOf<RTCStatsCollectorCallback>()
+
+    @Volatile
+    var isDisposed = false
+        private set
+
+    fun deliverHeldStats() {
+        val callbacks = synchronized(heldStatsCallbacks) {
+            heldStatsCallbacks.toList().also { heldStatsCallbacks.clear() }
+        }
+        callbacks.forEach { it.onStatsDelivered(RTCStatsReport(0, emptyMap())) }
+    }
+
     override fun getStats(callback: RTCStatsCollectorCallback?) {
+        if (holdStats && callback != null) {
+            synchronized(heldStatsCallbacks) { heldStatsCallbacks.add(callback) }
+            return
+        }
         callback?.onStatsDelivered(RTCStatsReport(0, emptyMap()))
     }
 
@@ -297,6 +320,7 @@ class MockPeerConnection(
     }
 
     override fun dispose() {
+        isDisposed = true
         iceConnectionState = IceConnectionState.CLOSED
         closed = true
         signalStateMachine.close()

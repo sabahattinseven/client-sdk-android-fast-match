@@ -625,6 +625,8 @@ internal constructor(
         // Must happen off the RTC thread, before the dispose below claims it.
         runBlocking {
             publisher?.drainPendingOffer(TEARDOWN_DRAIN_TIMEOUT)
+            publisher?.drainStats(TEARDOWN_DRAIN_TIMEOUT)
+            subscriber?.drainStats(TEARDOWN_DRAIN_TIMEOUT)
         }
         executeBlockingOnRTCThread(rtcThreadToken) {
             runBlocking {
@@ -1659,14 +1661,14 @@ internal constructor(
 
     fun getPublisherRTCStats(callback: RTCStatsCollectorCallback) {
         runBlocking {
-            publisher?.withPeerConnection { getStats(callback) }
+            publisher?.requestStats(callback) { getStats(it) }
                 ?: callback.onStatsDelivered(RTCStatsReport(0, emptyMap()))
         }
     }
 
     fun getSubscriberRTCStats(callback: RTCStatsCollectorCallback) {
         runBlocking {
-            subscriber?.withPeerConnection { getStats(callback) }
+            subscriber?.requestStats(callback) { getStats(it) }
                 ?: callback.onStatsDelivered(RTCStatsReport(0, emptyMap()))
         }
     }
@@ -1675,9 +1677,8 @@ internal constructor(
         val p = publisher
         return { statsCallback: RTCStatsCollectorCallback ->
             runBlocking {
-                p?.withPeerConnection {
-                    getStats(sender, statsCallback)
-                } ?: statsCallback.onStatsDelivered(RTCStatsReport(0, emptyMap()))
+                p?.requestStats(statsCallback) { getStats(sender, it) }
+                    ?: statsCallback.onStatsDelivered(RTCStatsReport(0, emptyMap()))
             }
         }
     }
@@ -1686,9 +1687,8 @@ internal constructor(
         val p = subscriber
         return { statsCallback: RTCStatsCollectorCallback ->
             runBlocking {
-                p?.withPeerConnection {
-                    getStats(receiver, statsCallback)
-                } ?: statsCallback.onStatsDelivered(RTCStatsReport(0, emptyMap()))
+                p?.requestStats(statsCallback) { getStats(receiver, it) }
+                    ?: statsCallback.onStatsDelivered(RTCStatsReport(0, emptyMap()))
             }
         }
     }
