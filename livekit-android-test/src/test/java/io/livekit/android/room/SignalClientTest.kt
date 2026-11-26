@@ -28,8 +28,12 @@ import io.livekit.android.test.mock.TestData.RECONNECT
 import io.livekit.android.test.mock.TestData.ROOM_UPDATE
 import io.livekit.android.test.util.toPBByteString
 import io.livekit.android.util.toOkioByteString
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.yield
 import kotlinx.serialization.json.Json
@@ -54,6 +58,7 @@ import org.mockito.kotlin.any
 import org.mockito.kotlin.argThat
 import org.mockito.kotlin.never
 import org.mockito.kotlin.times
+import java.io.IOException
 
 @ExperimentalCoroutinesApi
 class SignalClientTest : BaseTest() {
@@ -499,6 +504,63 @@ class SignalClientTest : BaseTest() {
             val result = runCatching { reconnectJob.await() }
             assertTrue("reconnect should have failed", result.isFailure)
         }
+    }
+
+    @Test
+    fun joinCancelledBeforeItStartsOpensNoSocket() = runTest {
+        val job = launch {
+            coroutineContext.job.cancel()
+            client.join(EXAMPLE_URL, "")
+        }
+        job.join()
+
+        assertEquals("a socket nobody can cancel would join the room", 0, wsFactory.createdWebSocketCount)
+    }
+
+    @Test
+    fun cancelledJoinIsNotReportedAsAFailure() = runTest {
+        val job = launch { client.join(EXAMPLE_URL, "") }
+        val socket = wsFactory.ws
+
+        job.cancelAndJoin()
+
+        assertTrue(socket.isClosed)
+        Mockito.verify(listener, never()).onError(any())
+        Mockito.verify(listener, never()).onClose(any(), any())
+    }
+
+    @Test
+    fun joinAfterACancelledJoinSucceeds() = runTest {
+        val cancelled = launch { client.join(EXAMPLE_URL, "") }
+        cancelled.cancelAndJoin()
+
+        val job = async { client.join(EXAMPLE_URL, "") }
+        connectWebsocketAndJoin()
+
+        assertEquals(JOIN.join, job.await())
+        assertEquals(true, client.isConnected)
+    }
+
+    /**
+     * A failed socket is validated with a blocking HTTP call before its failure is reported.
+     * A new attempt that starts during that call must not be the one that gets failed.
+     */
+    @Test
+    fun failureOfAReplacedSocketDoesNotFailTheNextJoin() = runTest {
+        val first = async { runCatching { client.join(EXAMPLE_URL, "") } }
+        val firstSocket = wsFactory.ws
+
+        var second: Deferred<LivekitRtc.JoinResponse>? = null
+        Mockito.`when`(okHttpClient.newCall(any())).thenAnswer {
+            second = async { client.join(EXAMPLE_URL, "") }
+            throw IOException("validation unreachable")
+        }
+
+        client.onFailure(firstSocket, IOException("connection reset"), null)
+
+        connectWebsocketAndJoin()
+        assertEquals(JOIN.join, second!!.await())
+        assertTrue(first.await().isFailure)
     }
 
     // mock data

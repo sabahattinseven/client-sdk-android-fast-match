@@ -190,16 +190,30 @@ constructor(
 
         return withDeadline(SIGNAL_CONNECT_TIMEOUT.milliseconds) {
             suspendCancellableCoroutine { cont ->
+                // A caller that was cancelled before getting here must not open a socket at
+                // all: nobody would be left to cancel it, and it would join the room.
+                if (!cont.isActive) {
+                    return@suspendCancellableCoroutine
+                }
                 // Wait for join response through WebSocketListener
                 joinContinuation = cont
+                val webSocket = websocketFactory.newWebSocket(request, this@SignalClient)
+                currentWs = webSocket
+                // Registered only once the socket exists, and bound to that socket: a
+                // handler installed earlier runs at once on a cancelled continuation and
+                // finds nothing to cancel.
                 cont.invokeOnCancellation {
-                    // If the coroutine is cancelled, websocket needs to be cancelled.
-                    // onFailure will handle cleanup.
                     LKLog.v { "connect cancelled, abort websocket" }
-                    joinContinuation = null
-                    currentWs?.cancel()
+                    if (joinContinuation === cont) {
+                        joinContinuation = null
+                    }
+                    // Detach before cancelling so the failure this produces is dropped as
+                    // stale instead of being charged to whichever attempt comes next.
+                    if (currentWs === webSocket) {
+                        currentWs = null
+                    }
+                    webSocket.cancel()
                 }
-                currentWs = websocketFactory.newWebSocket(request, this@SignalClient)
             }
         }
     }
@@ -353,6 +367,12 @@ constructor(
             }
         } catch (e: Throwable) {
             LKLog.e(e) { "failed to validate connection" }
+        }
+
+        // The validation call above blocks, long enough for a new attempt to have replaced
+        // this socket. Its join must not be failed by this socket's error.
+        if (webSocket != currentWs) {
+            return
         }
 
         val wasConnected = isConnected

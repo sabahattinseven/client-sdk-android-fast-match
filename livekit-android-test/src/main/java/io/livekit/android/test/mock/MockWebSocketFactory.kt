@@ -1,5 +1,5 @@
 /*
- * Copyright 2023-2024 LiveKit, Inc.
+ * Copyright 2023-2026 LiveKit, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -44,7 +44,15 @@ class MockWebSocketFactory : WebSocket.Factory {
      * The listener associated with [ws]
      */
     lateinit var listener: WebSocketListener
+
+    /**
+     * How many sockets have been created so far.
+     */
+    var createdWebSocketCount = 0
+        private set
+
     override fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket {
+        createdWebSocketCount++
         this.ws = MockWebSocket(request, listener) { byteString ->
             val signalRequest = SignalRequest.parseFrom(byteString.toPBByteString())
             handleSignalRequest(signalRequest)
