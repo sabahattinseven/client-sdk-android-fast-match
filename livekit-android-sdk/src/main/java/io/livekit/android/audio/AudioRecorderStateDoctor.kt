@@ -75,6 +75,10 @@ class AudioRecorderStateDoctor {
         }
     }
 
+    @VisibleForTesting
+    val isAttached: Boolean
+        get() = flags != null
+
     /** Whether tearing down the Java recorder is currently unsafe, see [startFailedLatch]. */
     val mustKeepRecorder: Boolean
         get() = startFailedLatch.get()

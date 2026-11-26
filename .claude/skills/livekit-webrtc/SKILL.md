@@ -151,7 +151,51 @@ the subscriber side. Constraints:
 - Chunked streaming (DataStream) waits for `waitForBufferStatusLow` between
   chunks — keep backpressure when adding send paths.
 
-## 7. Review checklist for WebRTC changes
+## 7. Audio recorder
+
+libwebrtc's Java recorder (`WebRtcAudioRecord`) corrupts its own state when native code
+has to create or start the `AudioRecord` and that fails: the next native start aborts the
+process, and a later recording thread crashes the capture resampler (livekit/libwebrtc
+#343, #315; unfixed in every published build). The rule that prevents it:
+
+- **Never let libwebrtc start recording without a successful Java-side start first.**
+  Everything that makes native code record goes through `audio/AudioRecorderGate.kt`:
+  `LocalParticipant.publishAudioTrack` (`acquire`, which also covers `republishTrack`
+  after a full reconnect or a room switch) and `LocalAudioTrack.enabled`
+  (`enableGuarded`, which covers unmute). A new path that publishes or enables an audio
+  track must reach one of those two; do not call `rtcTrack.setEnabled(true)` on a local
+  audio track directly.
+- A refused microphone is a normal outcome, not an error to hide: return false and report
+  `TrackException.MicrophoneUnavailableException`.
+- The gate's lock is never held across a hop to the RTC thread. Keep it that way; it is
+  what makes the gate safe to call from any thread.
+- `AudioRecorderStateDoctor` reaches two private libwebrtc fields by name (kept by
+  `consumer-rules.pro`). `AudioRecorderStateDoctorTest` fails if a libwebrtc update renames
+  them; fix the names, do not delete the test.
+- Never call `JavaAudioDeviceModule.requestStartRecording()`: a client-kept recording
+  thread crashes at the next native stop.
+- `Room.release()` must call `recorderGate.shutdown()` before `closeableManager.close()`.
+
+## 8. Session teardown
+
+On top of the disposal order in section 5, these hold for every teardown path
+(`close`, `switchSession`, full reconnect):
+
+- Before a peer connection is disposed: in-flight engine jobs are drained
+  (`drainInFlightJobs`), the publisher's pending offer is drained (`drainPendingOffer`),
+  and in-flight stats requests are drained (`drainStats`). Route any new stats call through
+  `PeerConnectionTransport.requestStats` so it is counted.
+- `RTCEngine.close()` is exclusive and returns whether it did the closing. Only the call
+  that closed reports `onEngineDisconnected`.
+- `Room.handleDisconnect` cancels and joins the connect and switch jobs first, then
+  disposes the peer connections, and only then cleans up local tracks, so cleanup never
+  mutates a live publisher.
+- `debounce` never cancels work that has begun. An offer cancelled after it started is
+  applied locally but never sent.
+- `SignalClient.connect` creates the socket before registering the cancel handler, and a
+  caller that is already cancelled opens no socket.
+
+## 9. Review checklist for WebRTC changes
 
 Before finishing any change in room/, webrtc/, or track code, verify:
 
@@ -165,5 +209,8 @@ Before finishing any change in room/, webrtc/, or track code, verify:
 5. No manual negotiate after adding publisher tracks.
 6. Reconnect paths keep working for both resume and full reconnect (run
    `livekit-android-test` — `MockE2ETest`-based tests cover these flows).
-7. Follow AGENTS.md error rules: no unchecked exceptions to consumers, prefer
+7. Does it publish or enable a local audio track? It must go through the recorder gate
+   (section 7).
+8. Does it dispose a peer connection or add a stats call? Check section 8.
+9. Follow AGENTS.md error rules: no unchecked exceptions to consumers, prefer
    `Result`, `withDeadline` not `withTimeout`, `LKLog` for logging.
