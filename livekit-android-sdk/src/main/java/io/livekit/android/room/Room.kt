@@ -1286,6 +1286,7 @@ constructor(
                 e2eeManager?.dispose()
                 e2eeManager = null
                 cleanupRemoteParticipantsAndRoomInfo()
+                localParticipant.failAllPendingRpcs()
                 engine.close()
                 localParticipant.cleanup()
 
@@ -1306,6 +1307,7 @@ constructor(
         e2eeManager?.dispose()
         e2eeManager = null
         cleanupRemoteParticipantsAndRoomInfo()
+        localParticipant.failAllPendingRpcs()
     }
 
     private fun cleanupRemoteParticipantsAndRoomInfo() {
