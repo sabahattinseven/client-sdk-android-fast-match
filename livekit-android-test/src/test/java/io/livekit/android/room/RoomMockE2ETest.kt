@@ -47,6 +47,7 @@ import livekit.LivekitRtc
 import org.junit.Assert
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -239,6 +240,36 @@ class RoomMockE2ETest : MockE2ETest() {
         val micPub = remoteParticipant.getTrackPublication(Track.Source.MICROPHONE)
         assertNotNull(micPub)
         assertNotNull(micPub?.track)
+    }
+
+    @Test
+    fun repeatedAddTrackSubscribesRemoteTrackOnce() = runTest {
+        connect()
+
+        simulateMessageFromServer(TestData.PARTICIPANT_JOIN)
+        val remoteParticipant = room.getParticipantBySid(TestData.REMOTE_PARTICIPANT.sid)!!
+        val receiver = MockRtpReceiver.create()
+        val mediaTrack = MockAudioStreamTrack()
+        val streams = arrayOf(
+            MockMediaStream(
+                id = createMediaStreamId(
+                    TestData.REMOTE_PARTICIPANT.sid,
+                    TestData.REMOTE_AUDIO_TRACK.sid,
+                ),
+            ),
+        )
+        val eventCollector = EventCollector(room.events, coroutineRule.scope)
+        room.onAddTrack(receiver, mediaTrack, streams)
+        val subscribedTrack = remoteParticipant.getTrackPublication(Track.Source.MICROPHONE)?.track
+        room.onAddTrack(receiver, mediaTrack, streams)
+        val events = eventCollector.stopCollecting()
+
+        assertIsClassList(
+            listOf(RoomEvent.TrackSubscribed::class.java),
+            events,
+        )
+        assertNotNull(subscribedTrack)
+        assertSame(subscribedTrack, remoteParticipant.getTrackPublication(Track.Source.MICROPHONE)?.track)
     }
 
     @Test
