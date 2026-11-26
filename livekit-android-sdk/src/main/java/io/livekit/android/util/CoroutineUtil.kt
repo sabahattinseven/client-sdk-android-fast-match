@@ -18,27 +18,39 @@ package io.livekit.android.util
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import kotlin.contracts.ExperimentalContracts
 import kotlin.contracts.InvocationKind
 import kotlin.contracts.contract
 import kotlin.time.Duration
 
+/**
+ * Collapses calls arriving within [waitMs] of each other into one call of [destinationFunction],
+ * made with the latest argument.
+ *
+ * A new call only restarts the wait. It never cancels a [destinationFunction] that has already
+ * begun: the publisher's offer is created through this, and an offer cancelled half way is
+ * applied locally but never sent, after which the connection waits forever for its answer.
+ */
 internal fun <T, R> debounce(
     waitMs: Long = 300L,
     coroutineScope: CoroutineScope,
     destinationFunction: suspend (T) -> R,
 ): (T) -> Unit {
-    var debounceJob: Deferred<R>? = null
+    val lock = Any()
+    var pendingWait: Job? = null
     return { param: T ->
-        debounceJob?.cancel()
-        debounceJob = coroutineScope.async {
-            delay(waitMs)
-            return@async destinationFunction(param)
+        synchronized(lock) {
+            pendingWait?.cancel()
+            pendingWait = coroutineScope.launch {
+                delay(waitMs)
+                // In a job of its own, so that cancelling the wait above cannot reach it.
+                coroutineScope.launch { destinationFunction(param) }
+            }
         }
     }
 }
