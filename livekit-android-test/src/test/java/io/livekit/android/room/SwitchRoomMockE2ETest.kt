@@ -179,6 +179,30 @@ class SwitchRoomMockE2ETest : MockE2ETest() {
         assertTrue(sentAddTrack)
     }
 
+    /**
+     * A track that could not be republished into one room must still be tried in the next:
+     * dropping it would leave every later match without it.
+     */
+    @Test
+    fun trackRefusedInOneSwitchIsRepublishedByTheNext() = runTest {
+        connect()
+        room.keepLocalMediaOnDisconnect = true
+        assertTrue(room.localParticipant.setMicrophoneEnabled(true))
+        val audioTrack = room.localParticipant.audioTrackPublications.first().second
+        val recorder = component.audioRecordPrewarmer()
+
+        // The microphone is taken while the first switch republishes.
+        recorder.canRecord = false
+        assertTrue(switchRoom().isSuccess)
+        assertTrue(room.localParticipant.audioTrackPublications.isEmpty())
+
+        recorder.canRecord = true
+        assertTrue(switchRoom().isSuccess)
+
+        assertEquals(1, room.localParticipant.audioTrackPublications.size)
+        assertSame(audioTrack, room.localParticipant.audioTrackPublications.first().second)
+    }
+
     @Test
     fun secondSwitchAbortsFirst() = runTest {
         connect()

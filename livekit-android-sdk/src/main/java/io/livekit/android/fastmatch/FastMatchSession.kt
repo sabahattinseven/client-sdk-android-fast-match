@@ -56,6 +56,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import livekit.org.webrtc.VideoSink
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -112,7 +113,7 @@ class FastMatchSession internal constructor(
      * (e.g. `room.initVideoRenderer`).
      */
     val room: Room,
-    coroutineDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    private val coroutineDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) {
     companion object {
         /**
@@ -241,7 +242,19 @@ class FastMatchSession internal constructor(
         beginMatchMetrics()
         return when (room.state) {
             Room.State.DISCONNECTED, Room.State.CONNECTING -> connectToMatch(url, token)
-            else -> room.switchRoom(url, token)
+            else -> {
+                val result = room.switchRoom(url, token)
+                // The room can drop between the state check above and the switch, which then
+                // refuses with an IllegalStateException. A skip must still reach the next
+                // match. (A switch aborted by a newer one is a CancellationException, which
+                // is an IllegalStateException too, and must not be retried here.)
+                val error = result.exceptionOrNull()
+                if (error is IllegalStateException && error !is CancellationException) {
+                    connectToMatch(url, token)
+                } else {
+                    result
+                }
+            }
         }.emitErrorEvents()
     }
 
@@ -257,10 +270,17 @@ class FastMatchSession internal constructor(
                 it.join()
             }
             connectAttempt = null
+            if (stateFlow.value == FastMatchState.ENDED) {
+                return Result.failure(IllegalStateException("Session has ended."))
+            }
             if (room.state != Room.State.DISCONNECTED) {
                 // An aborted connect can leave the room CONNECTING; reset it.
                 // Local media survives via keepLocalMediaOnDisconnect.
-                room.disconnect()
+                // Room.disconnect blocks until the transport is gone; keep that off the
+                // caller's thread, which is usually the main thread.
+                withContext(coroutineDispatcher) {
+                    room.disconnect()
+                }
             }
             stateFlow.value = FastMatchState.CONNECTING
             attempt = sessionScope.async {
@@ -387,6 +407,9 @@ class FastMatchSession internal constructor(
     /**
      * Leaves the current match but keeps local media hot (e.g. while the
      * matchmaker searches for the next match).
+     *
+     * Blocks until the connection is torn down, typically a few hundred milliseconds and
+     * longer on a struggling device, so call it off the main thread.
      */
     fun leaveMatch() {
         room.disconnect()
@@ -395,6 +418,8 @@ class FastMatchSession internal constructor(
     /**
      * Ends the session and releases all resources, including the camera, mic and
      * audio session. The session is unusable afterwards.
+     *
+     * Blocks like [leaveMatch], so call it off the main thread.
      */
     fun end() {
         if (stateFlow.value == FastMatchState.ENDED) {
@@ -430,16 +455,20 @@ class FastMatchSession internal constructor(
 
             is RoomEvent.TrackPublicationFailed -> onTrackPublicationFailed(event)
 
-            is RoomEvent.Disconnected -> {
-                endCurrentMatch(MatchEndReason.DISCONNECTED)
-                if (stateFlow.value != FastMatchState.ENDED) {
-                    stateFlow.value = FastMatchState.IDLE
-                }
-            }
+            is RoomEvent.Disconnected -> onRoomDisconnected()
 
             is RoomEvent.DataReceived -> onDataReceived(event)
 
             else -> {}
+        }
+    }
+
+    private fun onRoomDisconnected() {
+        endCurrentMatch(MatchEndReason.DISCONNECTED)
+        // Events arrive late: by now a newer join may be under way, and its state is not this
+        // event's to overwrite.
+        if (stateFlow.value != FastMatchState.ENDED && room.state == Room.State.DISCONNECTED) {
+            stateFlow.value = FastMatchState.IDLE
         }
     }
 
@@ -522,7 +551,7 @@ class FastMatchSession internal constructor(
 
     private fun onFirstFrameRendered(timestamp: Long) {
         updateMetrics { it.copy(firstFrameRenderedAt = timestamp) }
-        currentMetrics?.let { m ->
+        synchronized(metricsLock) { currentMetrics }?.let { m ->
             LKLog.i {
                 "FastMatch#${m.matchIndex} " +
                     "request→connected=${m.connectedAt?.minus(m.matchRequestedAt)}ms " +

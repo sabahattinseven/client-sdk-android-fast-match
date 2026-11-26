@@ -16,6 +16,8 @@
 
 package io.livekit.android.room.participant
 
+import android.Manifest
+import android.app.Application
 import io.livekit.android.room.DefaultsManager
 import io.livekit.android.room.track.LocalVideoTrack
 import io.livekit.android.room.track.LocalVideoTrackOptions
@@ -25,7 +27,12 @@ import io.livekit.android.test.mock.MockEglBase
 import io.livekit.android.test.mock.MockRTCThreadToken
 import io.livekit.android.test.mock.MockVideoCapturer
 import io.livekit.android.test.mock.MockVideoStreamTrack
+import io.livekit.android.test.mock.camera.MockCameraProvider
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runCurrent
 import livekit.org.webrtc.VideoCapturer
 import livekit.org.webrtc.VideoSource
 import org.junit.Assert.assertEquals
@@ -37,6 +44,7 @@ import org.junit.runner.RunWith
 import org.mockito.Mockito
 import org.mockito.Mockito.mock
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 
 @ExperimentalCoroutinesApi
 @RunWith(RobolectricTestRunner::class)
@@ -165,5 +173,29 @@ class PersistentLocalMediaMockE2ETest : MockE2ETest() {
 
         Mockito.verify(capturer, Mockito.atLeastOnce()).stopCapture()
         assertEquals(0, room.localParticipant.videoTrackPublications.size)
+    }
+
+    /**
+     * With retained media the camera feeds the self-view between matches. A skip that cancels
+     * the publish of the next match must not stop it.
+     */
+    @Test
+    fun cancelledEnableLeavesARetainedCameraRunning() = runTest {
+        connect()
+        room.keepLocalMediaOnDisconnect = true
+        MockCameraProvider.register()
+        shadowOf(context as Application).grantPermissions(Manifest.permission.CAMERA)
+        val track = room.localParticipant.getOrCreateDefaultVideoTrack()
+        track.start()
+        // The publish never gets its answer, as when the user skips mid-connect.
+        wsFactory.unregisterSignalRequestHandler(wsFactory.defaultSignalRequestHandler)
+
+        val job = launch(StandardTestDispatcher(testScheduler)) {
+            room.localParticipant.setCameraEnabled(true)
+        }
+        runCurrent()
+        job.cancelAndJoin()
+
+        assertTrue(track.enabled)
     }
 }

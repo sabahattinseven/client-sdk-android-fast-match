@@ -656,12 +656,14 @@ internal constructor(
                     reliableDataChannel = null
                     reliableDataChannelSubManager?.dispose()
                     reliableDataChannelSubManager = null
+                    releaseSubscriberDataChannel(reliableDataChannelSub)
                     reliableDataChannelSub = null
                     lossyDataChannelManager?.dispose()
                     lossyDataChannelManager = null
                     lossyDataChannel = null
                     lossyDataChannelSubManager?.dispose()
                     lossyDataChannelSubManager = null
+                    releaseSubscriberDataChannel(lossyDataChannelSub)
                     lossyDataChannelSub = null
 
                     publisher?.closeBlocking()
@@ -674,6 +676,21 @@ internal constructor(
         }
         recorderGate.onTransportClosed()
         client.close(reason = reason)
+    }
+
+    /**
+     * The channels the server opens on the subscriber have no manager to dispose them. Left
+     * alone, each session's native channels and observers stay referenced from Java for good,
+     * which adds up when one room serves hundreds of sessions.
+     */
+    private fun releaseSubscriberDataChannel(dataChannel: DataChannel?) {
+        dataChannel ?: return
+        try {
+            dataChannel.unregisterObserver()
+            dataChannel.dispose()
+        } catch (e: IllegalStateException) {
+            LKLog.d(e) { "Subscriber data channel was already released." }
+        }
     }
 
     /**

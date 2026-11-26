@@ -94,6 +94,7 @@ import livekit.org.webrtc.VideoProcessor
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Named
+import kotlin.coroutines.ContinuationInterceptor
 import kotlin.coroutines.coroutineContext
 import kotlin.math.max
 import kotlin.math.min
@@ -164,6 +165,7 @@ internal constructor(
      * Returns the default audio track, or creates one if it doesn't exist.
      * @exception SecurityException will be thrown if [Manifest.permission.RECORD_AUDIO] permission is missing.
      */
+    @Synchronized
     fun getOrCreateDefaultAudioTrack(): LocalAudioTrack {
         return defaultAudioTrack ?: createAudioTrack().also {
             defaultAudioTrack = it
@@ -174,6 +176,7 @@ internal constructor(
      * Returns the default video track, or creates one if it doesn't exist.
      * @exception SecurityException will be thrown if [Manifest.permission.CAMERA] permission is missing.
      */
+    @Synchronized
     fun getOrCreateDefaultVideoTrack(): LocalVideoTrack {
         return defaultVideoTrack ?: createVideoTrack().also {
             defaultVideoTrack = it
@@ -303,7 +306,7 @@ internal constructor(
      */
     @Throws(TrackException.PublishException::class)
     suspend fun setCameraEnabled(enabled: Boolean): Boolean {
-        return setTrackEnabled(Track.Source.CAMERA, enabled)
+        return setCaptureEnabled(Track.Source.CAMERA, enabled)
     }
 
     /**
@@ -319,7 +322,7 @@ internal constructor(
      */
     @Throws(TrackException.PublishException::class)
     suspend fun setMicrophoneEnabled(enabled: Boolean): Boolean {
-        return setTrackEnabled(Track.Source.MICROPHONE, enabled)
+        return setCaptureEnabled(Track.Source.MICROPHONE, enabled)
     }
 
     /**
@@ -355,6 +358,19 @@ internal constructor(
         return localTrackPublications.any { it.track == track }
     }
 
+    /**
+     * Enabling and muting the camera or microphone block on the RTC thread and on the platform
+     * recorder, for seconds in the worst case, and apps call this from the main thread. So it
+     * runs on this participant's dispatcher instead of the caller's.
+     */
+    private suspend fun setCaptureEnabled(source: Track.Source, enabled: Boolean): Boolean {
+        val dispatcher = scope.coroutineContext[ContinuationInterceptor]
+            ?: return setTrackEnabled(source, enabled)
+        return withContext(dispatcher) {
+            setTrackEnabled(source, enabled)
+        }
+    }
+
     private suspend fun setTrackEnabled(
         source: Track.Source,
         enabled: Boolean,
@@ -386,8 +402,10 @@ internal constructor(
                                 success = publishVideoTrack(track) || isTrackPublished(track)
                             } finally {
                                 // Cancellation unwinds without assigning success, so ownership is
-                                // rechecked here before tearing the track down.
-                                if (!success && !isTrackPublished(track)) {
+                                // rechecked here before tearing the track down. Retained media
+                                // stays as it was: it is the app's to stop, and a skip landing in
+                                // the middle of a connect must not blank the self-view.
+                                if (!success && !isTrackPublished(track) && !retainLocalMediaOnCleanup) {
                                     track.stopCapture()
                                     track.stop()
                                 }
@@ -1067,7 +1085,11 @@ internal constructor(
             // track from its sender doesn't release them, so they would otherwise be retained
             // until the connection closes. Stopping them releases the native resources and frees
             // the SDP m-sections for reuse. Limited to video, where this leak is significant.
-            if (track is LocalVideoTrack) {
+            //
+            // Not with retained media: there the peer connection lasts one match, so the leak
+            // is bounded, while stopping a transceiver on a live connection is not safe while
+            // an offer is pending or when it carries the bundle transport.
+            if (track is LocalVideoTrack && !retainLocalMediaOnCleanup) {
                 engine.stopTransceivers(listOfNotNull(track.transceiver) + track.simulcastTransceivers)
             }
         }
@@ -1412,6 +1434,9 @@ internal constructor(
         republishes = parked + pubs.filter { it.track !in parkedTracks }
 
         for (publication in pubs) {
+            // Otherwise leaked on every reconnect and switch: unpublishTrack no longer finds
+            // these publications, so it never gets to cancel their jobs.
+            jobs.remove(publication)?.cancel()
             internalListener?.onTrackUnpublished(publication, this)
             eventBus.postEvent(ParticipantEvent.LocalTrackUnpublished(this, publication), scope)
         }
@@ -1421,33 +1446,50 @@ internal constructor(
         val remaining = republishes?.toMutableList() ?: mutableListOf()
         republishes = null
 
+        val failed = mutableListOf<LocalTrackPublication>()
         try {
             while (remaining.isNotEmpty()) {
-                republishTrack(remaining.first())
+                val publication = remaining.first()
+                if (!republishTrack(publication)) {
+                    failed.add(publication)
+                }
                 remaining.removeAt(0)
             }
         } catch (e: CancellationException) {
             // Re-park the unfinished remainder so the next attempt republishes it.
-            republishes = remaining.toList()
+            republishes = failed + remaining
             throw e
+        }
+        if (failed.isNotEmpty()) {
+            republishes = failed
         }
     }
 
-    private suspend fun republishTrack(pub: LocalTrackPublication) {
-        val track = pub.track ?: return
+    /**
+     * @return false when the track should be tried again by the next reconnect or switch.
+     */
+    private suspend fun republishTrack(pub: LocalTrackPublication): Boolean {
+        val track = pub.track ?: return true
         unpublishTrack(track, false)
         // Cannot publish muted tracks.
         if (pub.muted) {
-            return
+            return true
         }
         val success = when (track) {
             is LocalAudioTrack -> publishAudioTrack(track, pub.options as AudioTrackPublishOptions, null)
             is LocalVideoTrack -> publishVideoTrack(track, pub.options as VideoTrackPublishOptions, null)
             else -> throw IllegalStateException("LocalParticipant has a non local track publish?")
         }
-        if (!success) {
-            track.stop()
+        if (success) {
+            return true
         }
+        if (retainLocalMediaOnCleanup) {
+            // Retained media keeps running and stays parked. Dropping it here would leave
+            // every later match without the track until the app publishes it again.
+            return false
+        }
+        track.stop()
+        return true
     }
 
     internal fun onLocalTrackSubscribed(publication: LocalTrackPublication) {
