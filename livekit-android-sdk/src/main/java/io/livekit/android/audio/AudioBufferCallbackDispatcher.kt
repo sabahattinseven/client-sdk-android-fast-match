@@ -1,5 +1,5 @@
 /*
- * Copyright 2024 LiveKit, Inc.
+ * Copyright 2024-2026 LiveKit, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -25,7 +25,14 @@ import java.nio.ByteBuffer
 class AudioBufferCallbackDispatcher : livekit.org.webrtc.audio.JavaAudioDeviceModule.AudioBufferCallback {
     var bufferCallback: AudioBufferCallback? = null
 
+    /**
+     * Runs on the recording thread before each buffer is handed to libwebrtc's native code.
+     */
+    @Volatile
+    internal var beforeDelivery: (() -> Unit)? = null
+
     override fun onBuffer(buffer: ByteBuffer, audioFormat: Int, channelCount: Int, sampleRate: Int, bytesRead: Int, captureTimeNs: Long): Long {
+        beforeDelivery?.invoke()
         return bufferCallback?.onBuffer(
             buffer = buffer,
             audioFormat = audioFormat,

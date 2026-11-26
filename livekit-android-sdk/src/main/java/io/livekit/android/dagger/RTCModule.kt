@@ -16,11 +16,14 @@
 
 package io.livekit.android.dagger
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.javax.sdp.SdpFactory
 import android.media.AudioAttributes
 import android.media.MediaRecorder
 import android.os.Build
+import androidx.core.content.ContextCompat
 import dagger.Module
 import dagger.Provides
 import dagger.Reusable
@@ -28,8 +31,9 @@ import io.livekit.android.LiveKit
 import io.livekit.android.audio.AudioBufferCallbackDispatcher
 import io.livekit.android.audio.AudioProcessingController
 import io.livekit.android.audio.AudioProcessorOptions
-import io.livekit.android.audio.AudioRecordPrewarmer
 import io.livekit.android.audio.AudioRecordSamplesDispatcher
+import io.livekit.android.audio.AudioRecorderGate
+import io.livekit.android.audio.AudioRecorderStateDoctor
 import io.livekit.android.audio.CommunicationWorkaround
 import io.livekit.android.audio.JavaAudioRecordPrewarmer
 import io.livekit.android.audio.NoAudioRecordPrewarmer
@@ -155,7 +159,14 @@ internal object RTCModule {
 
     @Provides
     @Singleton
+    fun audioRecorderStateDoctor(): AudioRecorderStateDoctor {
+        return AudioRecorderStateDoctor()
+    }
+
+    @Provides
+    @Singleton
     @JvmSuppressWildcards
+    @Suppress("LongParameterList")
     fun audioModule(
         @Named(InjectionNames.OVERRIDE_AUDIO_DEVICE_MODULE)
         audioDeviceModuleOverride: AudioDeviceModule?,
@@ -169,8 +180,13 @@ internal object RTCModule {
         audioRecordSamplesDispatcher: AudioRecordSamplesDispatcher,
         @Named(InjectionNames.LOCAL_AUDIO_BUFFER_CALLBACK_DISPATCHER)
         audioBufferCallbackDispatcher: AudioBufferCallbackDispatcher,
+        recorderStateDoctor: AudioRecorderStateDoctor,
     ): AudioDeviceModule {
         if (audioDeviceModuleOverride != null) {
+            // The app's own callbacks are in place, so only the repairs that need none apply.
+            if (audioDeviceModuleOverride is JavaAudioDeviceModule) {
+                recorderStateDoctor.attach(audioDeviceModuleOverride)
+            }
             return audioDeviceModuleOverride
         }
 
@@ -178,6 +194,7 @@ internal object RTCModule {
         val audioRecordErrorCallback = object : JavaAudioDeviceModule.AudioRecordErrorCallback {
             override fun onWebRtcAudioRecordInitError(errorMessage: String?) {
                 LKLog.e { "onWebRtcAudioRecordInitError: $errorMessage" }
+                recorderStateDoctor.onInitError(errorMessage)
             }
 
             override fun onWebRtcAudioRecordStartError(
@@ -185,6 +202,7 @@ internal object RTCModule {
                 errorMessage: String?,
             ) {
                 LKLog.e { "onWebRtcAudioRecordStartError: $errorCode. $errorMessage" }
+                recorderStateDoctor.onStartError()
             }
 
             override fun onWebRtcAudioRecordError(errorMessage: String?) {
@@ -250,24 +268,42 @@ internal object RTCModule {
             .setAudioBufferCallback(audioBufferCallbackDispatcher)
 
         moduleCustomizer?.invoke(builder)
+        audioBufferCallbackDispatcher.beforeDelivery = recorderStateDoctor::settleBeforeFirstDelivery
         return builder.createAudioDeviceModule()
-            .apply { closeableManager.registerClosable { release() } }
+            .apply {
+                recorderStateDoctor.attach(this)
+                closeableManager.registerClosable { release() }
+            }
     }
 
+    /**
+     * The recorder is always started through the Java audio device module when there is one,
+     * even with prewarming turned off: that setting only drops the prewarms done for latency.
+     */
     @Provides
-    fun audioPrewarmer(
+    @Singleton
+    fun audioRecorderGate(
         @Named(InjectionNames.OVERRIDE_DISABLE_AUDIO_PREWARM)
         disableAudioPrewarm: Boolean,
         audioDeviceModule: AudioDeviceModule,
-    ): AudioRecordPrewarmer {
-        return if (disableAudioPrewarm) {
-            NoAudioRecordPrewarmer()
-        } else if (audioDeviceModule is JavaAudioDeviceModule) {
+        recorderStateDoctor: AudioRecorderStateDoctor,
+        appContext: Context,
+    ): AudioRecorderGate {
+        val prewarmer = if (audioDeviceModule is JavaAudioDeviceModule) {
             JavaAudioRecordPrewarmer(audioDeviceModule)
         } else {
-            LKLog.w { "Custom audio device module detected. Audio record prewarming is not available." }
+            LKLog.w { "Custom audio device module detected. The audio recorder is not managed by LiveKit." }
             NoAudioRecordPrewarmer()
         }
+        return AudioRecorderGate(
+            prewarmer = prewarmer,
+            doctor = recorderStateDoctor,
+            latencyPrewarmEnabled = !disableAudioPrewarm,
+            hasRecordPermission = {
+                ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) ==
+                    PackageManager.PERMISSION_GRANTED
+            },
+        )
     }
 
     @Provides

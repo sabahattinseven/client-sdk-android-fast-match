@@ -18,6 +18,7 @@ package io.livekit.android.fastmatch
 
 import io.livekit.android.room.participant.RemoteParticipant
 import io.livekit.android.room.track.AudioTrack
+import io.livekit.android.room.track.MicrophoneFailure
 import io.livekit.android.room.track.VideoTrack
 
 /**
@@ -88,6 +89,13 @@ sealed class FastMatchEvent {
      * An in-match chat message arrived from [peer].
      */
     class ChatReceived(val message: String, val peer: RemoteParticipant?) : FastMatchEvent()
+
+    /**
+     * The microphone could not be opened (missing permission, or held by another app or a
+     * phone call), so the match continues without local audio. Call
+     * [FastMatchSession.setMicEnabled] again to retry.
+     */
+    class MicrophoneUnavailable(val reason: MicrophoneFailure) : FastMatchEvent()
 
     /**
      * A non-fatal session error. The session remains usable; a new match can be

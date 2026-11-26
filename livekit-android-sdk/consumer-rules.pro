@@ -48,3 +48,10 @@
 -keepclassmembers class com.google.protobuf.** extends com.google.protobuf.GeneratedMessageLite {
   <fields>;
 }
+
+# AudioRecorderStateDoctor reaches these two fields by name to repair the recorder after a
+# failed start or init (livekit/libwebrtc#343, #315).
+-keepclassmembers class livekit.org.webrtc.audio.WebRtcAudioRecord {
+    java.util.concurrent.atomic.AtomicBoolean nativeCalledInitRecording;
+    java.util.concurrent.atomic.AtomicBoolean nativeCalledStartRecording;
+}

@@ -31,7 +31,9 @@ import io.livekit.android.room.track.AudioTrack
 import io.livekit.android.room.track.CameraPosition
 import io.livekit.android.room.track.DataPublishReliability
 import io.livekit.android.room.track.LocalVideoTrack
+import io.livekit.android.room.track.MicrophoneFailure
 import io.livekit.android.room.track.Track
+import io.livekit.android.room.track.TrackException
 import io.livekit.android.room.track.VideoCodec
 import io.livekit.android.room.track.VideoTrack
 import io.livekit.android.util.LKLog
@@ -197,8 +199,9 @@ class FastMatchSession internal constructor(
         micDesired = micEnabled
         return try {
             room.startAudioSession()
-            if (micEnabled) {
-                room.localParticipant.getOrCreateDefaultAudioTrack().prewarm()
+            if (micEnabled && !room.localParticipant.getOrCreateDefaultAudioTrack().prewarm()) {
+                // Not fatal: the match can run without local audio and the mic can be retried.
+                eventsFlow.tryEmit(FastMatchEvent.MicrophoneUnavailable(MicrophoneFailure.RECORDER_UNAVAILABLE))
             }
             if (cameraEnabled) {
                 val track = room.localParticipant.getOrCreateDefaultVideoTrack()
@@ -345,8 +348,8 @@ class FastMatchSession internal constructor(
     suspend fun setMicEnabled(enabled: Boolean): Result<Unit> {
         micDesired = enabled
         return try {
-            if (room.state == Room.State.CONNECTED) {
-                room.localParticipant.setMicrophoneEnabled(enabled)
+            if (room.state == Room.State.CONNECTED && !room.localParticipant.setMicrophoneEnabled(enabled) && enabled) {
+                return Result.failure(TrackException.MicrophoneUnavailableException(MicrophoneFailure.RECORDER_UNAVAILABLE))
             }
             Result.success(Unit)
         } catch (e: Exception) {
@@ -425,6 +428,8 @@ class FastMatchSession internal constructor(
 
             is RoomEvent.TrackSubscribed -> onTrackSubscribed(event)
 
+            is RoomEvent.TrackPublicationFailed -> onTrackPublicationFailed(event)
+
             is RoomEvent.Disconnected -> {
                 endCurrentMatch(MatchEndReason.DISCONNECTED)
                 if (stateFlow.value != FastMatchState.ENDED) {
@@ -432,19 +437,26 @@ class FastMatchSession internal constructor(
                 }
             }
 
-            is RoomEvent.DataReceived -> {
-                if (event.topic == CHAT_TOPIC) {
-                    eventsFlow.tryEmit(
-                        FastMatchEvent.ChatReceived(
-                            message = event.data.toString(Charsets.UTF_8),
-                            peer = event.participant,
-                        ),
-                    )
-                }
-            }
+            is RoomEvent.DataReceived -> onDataReceived(event)
 
             else -> {}
         }
+    }
+
+    private fun onDataReceived(event: RoomEvent.DataReceived) {
+        if (event.topic == CHAT_TOPIC) {
+            eventsFlow.tryEmit(
+                FastMatchEvent.ChatReceived(
+                    message = event.data.toString(Charsets.UTF_8),
+                    peer = event.participant,
+                ),
+            )
+        }
+    }
+
+    private fun onTrackPublicationFailed(event: RoomEvent.TrackPublicationFailed) {
+        val failure = event.e as? TrackException.MicrophoneUnavailableException ?: return
+        eventsFlow.tryEmit(FastMatchEvent.MicrophoneUnavailable(failure.reason))
     }
 
     private fun onMatchRoomConnected() {

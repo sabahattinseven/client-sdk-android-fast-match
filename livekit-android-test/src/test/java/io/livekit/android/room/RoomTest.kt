@@ -21,7 +21,6 @@ import android.net.ConnectivityManager.NetworkCallback
 import android.net.Network
 import androidx.test.core.app.ApplicationProvider
 import io.livekit.android.audio.NoAudioHandler
-import io.livekit.android.audio.NoAudioRecordPrewarmer
 import io.livekit.android.audio.NoopCommunicationWorkaround
 import io.livekit.android.e2ee.E2EEManager
 import io.livekit.android.events.DisconnectReason
@@ -41,6 +40,7 @@ import io.livekit.android.test.mock.MockEglBase
 import io.livekit.android.test.mock.MockLKObjects
 import io.livekit.android.test.mock.MockNetworkCallbackRegistry
 import io.livekit.android.test.mock.TestData
+import io.livekit.android.test.mock.audio.createTestAudioRecorderGate
 import io.livekit.android.test.mock.room.participant.TestRemoteParticipantFactory
 import io.livekit.android.test.mock.room.util.MockConnectionWarmer
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -134,7 +134,7 @@ class RoomTest {
             audioDeviceModule = MockAudioDeviceModule(),
             regionUrlProviderFactory = regionUrlProviderFactory,
             connectionWarmer = MockConnectionWarmer(),
-            audioRecordPrewarmer = NoAudioRecordPrewarmer(),
+            recorderGate = createTestAudioRecorderGate(),
             incomingDataStreamManager = IncomingDataStreamManagerImpl(),
             rpcClientManager = io.livekit.android.room.rpc.RpcClientManager(
                 engine = rtcEngine,

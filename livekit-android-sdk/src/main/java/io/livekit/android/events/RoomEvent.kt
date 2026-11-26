@@ -165,7 +165,11 @@ sealed class RoomEvent(val room: Room) : Event() {
         room: Room,
         val track: Track,
         val participant: LocalParticipant,
-        e: TrackException.PublishException,
+        /**
+         * Why publishing failed. A [TrackException.MicrophoneUnavailableException] means the
+         * microphone could not be opened.
+         */
+        val e: TrackException.PublishException,
     ) : RoomEvent(room)
 
     /**

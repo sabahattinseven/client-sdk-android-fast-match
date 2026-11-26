@@ -1,5 +1,5 @@
 /*
- * Copyright 2023-2025 LiveKit, Inc.
+ * Copyright 2023-2026 LiveKit, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -23,9 +23,9 @@ import dagger.Provides
 import dagger.Reusable
 import io.livekit.android.audio.AudioBufferCallbackDispatcher
 import io.livekit.android.audio.AudioProcessingController
-import io.livekit.android.audio.AudioRecordPrewarmer
 import io.livekit.android.audio.AudioRecordSamplesDispatcher
-import io.livekit.android.audio.NoAudioRecordPrewarmer
+import io.livekit.android.audio.AudioRecorderGate
+import io.livekit.android.audio.AudioRecorderStateDoctor
 import io.livekit.android.dagger.CapabilitiesGetter
 import io.livekit.android.dagger.InjectionNames
 import io.livekit.android.e2ee.DataPacketCryptorManager
@@ -33,6 +33,8 @@ import io.livekit.android.e2ee.KeyProvider
 import io.livekit.android.test.mock.MockAudioDeviceModule
 import io.livekit.android.test.mock.MockAudioProcessingController
 import io.livekit.android.test.mock.MockEglBase
+import io.livekit.android.test.mock.audio.FakeAudioRecordPrewarmer
+import io.livekit.android.test.mock.audio.createTestAudioRecorderGate
 import io.livekit.android.test.mock.e2ee.ReversingDataPacketCryptorManager
 import io.livekit.android.webrtc.PeerConnectionFactoryManager
 import io.livekit.android.webrtc.peerconnection.RTCThreadToken
@@ -83,8 +85,24 @@ object TestRTCModule {
     }
 
     @Provides
-    fun audioPrewarmer(): AudioRecordPrewarmer {
-        return NoAudioRecordPrewarmer()
+    @Singleton
+    fun fakeAudioRecordPrewarmer(): FakeAudioRecordPrewarmer {
+        return FakeAudioRecordPrewarmer()
+    }
+
+    @Provides
+    @Singleton
+    fun audioRecorderStateDoctor(): AudioRecorderStateDoctor {
+        return AudioRecorderStateDoctor()
+    }
+
+    @Provides
+    @Singleton
+    fun audioRecorderGate(
+        prewarmer: FakeAudioRecordPrewarmer,
+        doctor: AudioRecorderStateDoctor,
+    ): AudioRecorderGate {
+        return createTestAudioRecorderGate(prewarmer, doctor)
     }
 
     @Provides

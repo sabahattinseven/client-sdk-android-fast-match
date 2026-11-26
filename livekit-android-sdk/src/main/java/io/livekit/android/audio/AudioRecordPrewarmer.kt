@@ -17,6 +17,7 @@
 package io.livekit.android.audio
 
 import io.livekit.android.room.track.LocalAudioTrackOptions
+import io.livekit.android.util.LKLog
 import livekit.org.webrtc.audio.AudioProcessingOptions
 import livekit.org.webrtc.audio.JavaAudioDeviceModule
 
@@ -24,7 +25,10 @@ import livekit.org.webrtc.audio.JavaAudioDeviceModule
  * @suppress
  */
 interface AudioRecordPrewarmer {
-    fun prewarm(options: LocalAudioTrackOptions)
+    /**
+     * @return whether the recorder is running afterwards.
+     */
+    fun prewarm(options: LocalAudioTrackOptions): Boolean
     fun stop()
 }
 
@@ -32,8 +36,8 @@ interface AudioRecordPrewarmer {
  * @suppress
  */
 class NoAudioRecordPrewarmer : AudioRecordPrewarmer {
-    override fun prewarm(options: LocalAudioTrackOptions) {
-        // nothing to do.
+    override fun prewarm(options: LocalAudioTrackOptions): Boolean {
+        return true
     }
 
     override fun stop() {
@@ -45,18 +49,30 @@ class NoAudioRecordPrewarmer : AudioRecordPrewarmer {
  * @suppress
  */
 class JavaAudioRecordPrewarmer(private val audioDeviceModule: JavaAudioDeviceModule) : AudioRecordPrewarmer {
-    override fun prewarm(options: LocalAudioTrackOptions) {
-        audioDeviceModule.prewarmRecording(
-            AudioProcessingOptions(
-                options.echoCancellation,
-                options.noiseSuppression,
-                options.autoGainControl,
-                options.highPassFilter,
-            ),
-        )
+    // libwebrtc asserts on unexpected recorder states, so both calls catch Throwable.
+    @Suppress("TooGenericExceptionCaught")
+    override fun prewarm(options: LocalAudioTrackOptions): Boolean {
+        return try {
+            audioDeviceModule.prewarmRecording(
+                AudioProcessingOptions(
+                    options.echoCancellation,
+                    options.noiseSuppression,
+                    options.autoGainControl,
+                    options.highPassFilter,
+                ),
+            )
+        } catch (e: Throwable) {
+            LKLog.e(e) { "Audio record prewarm failed." }
+            false
+        }
     }
 
+    @Suppress("TooGenericExceptionCaught")
     override fun stop() {
-        audioDeviceModule.requestStopRecording()
+        try {
+            audioDeviceModule.requestStopRecording()
+        } catch (e: Throwable) {
+            LKLog.e(e) { "Audio record stop failed." }
+        }
     }
 }

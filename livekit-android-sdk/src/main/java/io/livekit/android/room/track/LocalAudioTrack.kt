@@ -26,8 +26,8 @@ import dagger.assisted.AssistedInject
 import io.livekit.android.audio.AudioBufferCallback
 import io.livekit.android.audio.AudioBufferCallbackDispatcher
 import io.livekit.android.audio.AudioProcessingController
-import io.livekit.android.audio.AudioRecordPrewarmer
 import io.livekit.android.audio.AudioRecordSamplesDispatcher
+import io.livekit.android.audio.AudioRecorderGate
 import io.livekit.android.audio.MixerAudioBufferCallback
 import io.livekit.android.dagger.InjectionNames
 import io.livekit.android.room.participant.LocalParticipant
@@ -72,7 +72,7 @@ constructor(
     private val audioRecordSamplesDispatcher: AudioRecordSamplesDispatcher,
     @Named(InjectionNames.LOCAL_AUDIO_BUFFER_CALLBACK_DISPATCHER)
     private val audioBufferCallbackDispatcher: AudioBufferCallbackDispatcher,
-    private val audioRecordPrewarmer: AudioRecordPrewarmer,
+    internal val recorderGate: AudioRecorderGate,
     rtcThreadToken: RTCThreadToken,
 ) : AudioTrack(name, mediaTrack, rtcThreadToken) {
     /**
@@ -100,13 +100,43 @@ constructor(
      * Prewarms the audio stack if needed by starting the recording regardless of whether it's being published.
      *
      * Platform AEC/NS are configured from [LocalAudioTrackOptions] before the audio session starts.
+     *
+     * @return whether the recorder is running afterwards. False means the microphone cannot be
+     * opened right now (missing permission, or held by another app or a phone call).
      */
-    fun prewarm() {
-        audioRecordPrewarmer.prewarm(options)
+    fun prewarm(): Boolean {
+        return recorderGate.prewarm(options) == null
     }
 
+    /**
+     * Stops a recorder started by [prewarm]. Has no effect while the track is published and
+     * recording.
+     */
     fun stopPrewarm() {
-        audioRecordPrewarmer.stop()
+        recorderGate.requestStop()
+    }
+
+    /**
+     * Enabling a published track makes libwebrtc start recording, so the recorder is started
+     * first and the change is dropped when the microphone cannot be opened. Use
+     * [io.livekit.android.room.participant.LocalParticipant.setMicrophoneEnabled] to learn
+     * whether it took effect.
+     */
+    override var enabled: Boolean
+        get() = super.enabled
+        set(value) {
+            trySetEnabled(value)
+        }
+
+    /**
+     * @return null when the track's enabled state was changed, otherwise why it was refused.
+     */
+    internal fun trySetEnabled(value: Boolean): TrackException.MicrophoneUnavailableException? {
+        if (!value) {
+            super.enabled = false
+            return null
+        }
+        return recorderGate.enableGuarded(this, options) { super.enabled = true }
     }
 
     /**

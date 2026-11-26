@@ -54,7 +54,7 @@ abstract class Track(
     }
         internal set
 
-    var enabled: Boolean
+    open var enabled: Boolean
         get() = withRTCTrack(defaultValue = false) { rtcTrack.enabled() }
         set(value) = withRTCTrack { rtcTrack.setEnabled(value) }
 
@@ -235,8 +235,32 @@ sealed class TrackException(message: String? = null, cause: Throwable? = null) :
     class MediaException(message: String? = null, cause: Throwable? = null) :
         TrackException(message, cause)
 
-    class PublishException(message: String? = null, cause: Throwable? = null) :
+    open class PublishException(message: String? = null, cause: Throwable? = null) :
         TrackException(message, cause)
+
+    /**
+     * The microphone could not be opened, so the audio track was not published or unmuted.
+     * The room stays connected without local audio; enabling the microphone can be retried.
+     */
+    class MicrophoneUnavailableException(val reason: MicrophoneFailure) :
+        PublishException("Microphone is unavailable: $reason")
+}
+
+/**
+ * Why the microphone could not be opened.
+ */
+enum class MicrophoneFailure {
+    /** The app does not hold the RECORD_AUDIO permission. */
+    PERMISSION_DENIED,
+
+    /**
+     * The platform refused to create or start the recorder, typically because another app or
+     * a phone call holds the microphone, or the app is in the background.
+     */
+    RECORDER_UNAVAILABLE,
+
+    /** The room has been released. */
+    RELEASED,
 }
 
 const val KIND_AUDIO = "audio"

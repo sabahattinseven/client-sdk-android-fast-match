@@ -370,7 +370,8 @@ internal constructor(
                     if (source == Track.Source.CAMERA && pub.track is LocalVideoTrack) {
                         (pub.track as? LocalVideoTrack)?.startCapture()
                     }
-                    success = true
+                    // An audio track stays muted when the microphone cannot be opened.
+                    success = !pub.muted
                 } else {
                     // Not published yet, create the default track and publish.
                     when (source) {
@@ -490,6 +491,14 @@ internal constructor(
             return false
         }
 
+        // Publishing makes libwebrtc start recording once the offer is answered. The recorder
+        // has to be running by then, see AudioRecorderGate.
+        track.recorderGate.acquire(track, track.options)?.let { failure ->
+            publishListener?.onPublishFailure(failure)
+            eventBus.postEvent(ParticipantEvent.LocalTrackPublicationFailed(this, track, failure), scope)
+            return false
+        }
+
         val encodings = listOf(
             RtpParameters.Encoding(null, true, null).apply {
                 if (options.audioBitrate != null && options.audioBitrate > 0) {
@@ -513,6 +522,11 @@ internal constructor(
             )
         } catch (e: TrackException.PublishException) {
             LKLog.e(e) { "Error thrown when publishing track:" }
+        } finally {
+            // Also reached on cancellation. A concurrent publish may own this same track.
+            if (publication == null && !isTrackPublished(track)) {
+                track.recorderGate.release(track)
+            }
         }
 
         if (publication != null) {
@@ -1058,6 +1072,9 @@ internal constructor(
                 track.transceiver = null
                 track.clearSimulcastCodecs()
             }
+        }
+        if (track is LocalAudioTrack) {
+            track.recorderGate.release(track)
         }
         if (stopOnUnpublish) {
             track.stop()

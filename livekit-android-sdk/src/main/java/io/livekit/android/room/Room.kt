@@ -32,7 +32,7 @@ import io.livekit.android.RoomOptions
 import io.livekit.android.Version
 import io.livekit.android.audio.AudioHandler
 import io.livekit.android.audio.AudioProcessingController
-import io.livekit.android.audio.AudioRecordPrewarmer
+import io.livekit.android.audio.AudioRecorderGate
 import io.livekit.android.audio.AudioSwitchHandler
 import io.livekit.android.audio.AuthedAudioProcessingController
 import io.livekit.android.audio.CommunicationWorkaround
@@ -155,7 +155,7 @@ constructor(
     private val audioDeviceModule: AudioDeviceModule,
     private val regionUrlProviderFactory: RegionUrlProvider.Factory,
     private val connectionWarmer: ConnectionWarmer,
-    private val audioRecordPrewarmer: AudioRecordPrewarmer,
+    private val recorderGate: AudioRecorderGate,
     private val incomingDataStreamManager: IncomingDataStreamManager,
     private val rpcClientManager: RpcClientManager,
     private val rpcServerManager: RpcServerManager,
@@ -286,7 +286,7 @@ constructor(
         audioSessionStarted = false
         audioHandler.stop()
         communicationWorkaround.stop()
-        audioRecordPrewarmer.stop()
+        recorderGate.requestStop()
     }
 
     @FlowObservable
@@ -889,6 +889,9 @@ constructor(
         // connect/disconnect.
         localParticipant.dispose()
         stopAudioSession()
+        // The recording thread calls into the native audio module; it must be gone before the
+        // module and the peer connection factory are released below.
+        recorderGate.shutdown()
         closeableManager.close()
     }
 

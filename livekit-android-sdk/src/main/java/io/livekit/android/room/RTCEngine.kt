@@ -23,6 +23,7 @@ import com.google.protobuf.ByteString
 import com.vdurmont.semver4j.Semver
 import io.livekit.android.ConnectOptions
 import io.livekit.android.RoomOptions
+import io.livekit.android.audio.AudioRecorderGate
 import io.livekit.android.dagger.InjectionNames
 import io.livekit.android.e2ee.DataPacketCryptorManager
 import io.livekit.android.e2ee.E2EEManager
@@ -121,6 +122,7 @@ internal constructor(
     private val ioDispatcher: CoroutineDispatcher,
     private val rtcThreadToken: RTCThreadToken,
     private val dataPacketCryptorFactory: DataPacketCryptorManager.Factory,
+    private val recorderGate: AudioRecorderGate,
 ) : SignalClient.Listener {
     internal var listener: Listener? = null
 
@@ -624,6 +626,7 @@ internal constructor(
                 }
             }
         }
+        recorderGate.onTransportClosed()
         client.close(reason = reason)
     }
 

@@ -1,5 +1,5 @@
 /*
- * Copyright 2023-2024 LiveKit, Inc.
+ * Copyright 2023-2026 LiveKit, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -40,7 +40,14 @@ class LocalTrackPublication(
 
             val mediaTrack = track ?: return
 
-            mediaTrack.enabled = !muted
+            if (mediaTrack is LocalAudioTrack) {
+                // Unmuting is refused when the microphone cannot be opened; stay muted then.
+                if (mediaTrack.trySetEnabled(!muted) != null) {
+                    return
+                }
+            } else {
+                mediaTrack.enabled = !muted
+            }
             super.muted = muted
 
             // send updates to server
