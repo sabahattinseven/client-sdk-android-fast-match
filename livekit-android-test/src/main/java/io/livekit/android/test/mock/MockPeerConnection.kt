@@ -33,6 +33,8 @@ import livekit.org.webrtc.RtpTransceiver
 import livekit.org.webrtc.SdpObserver
 import livekit.org.webrtc.SessionDescription
 import livekit.org.webrtc.StatsObserver
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicInteger
 
 private class MockNativePeerConnectionFactory : NativePeerConnectionFactory {
     override fun createNativePeerConnection(): Long = 0L
@@ -53,7 +55,40 @@ class MockPeerConnection(
 
     private val transceivers = mutableListOf<RtpTransceiver>()
 
-    override fun getLocalDescription(): SessionDescription? = localDesc
+    /** When set, [getLocalDescription] throws it. */
+    @Volatile
+    var localDescriptionError: Throwable? = null
+
+    /** When set, [setRemoteDescription] throws it before doing anything else. */
+    @Volatile
+    var setRemoteDescriptionError: Throwable? = null
+
+    /** When set, both `addTransceiver(track, …)` overloads throw it instead of adding a transceiver. */
+    @Volatile
+    var addTransceiverError: Throwable? = null
+
+    /** How many times [removeTrack] was called. */
+    val removeTrackCount = AtomicInteger()
+
+    /**
+     * When true, [getSenders] reports the senders of [getTransceivers], as libwebrtc does. Off by
+     * default, where it reports none.
+     */
+    @Volatile
+    var reportSenders = false
+
+    /** Remote tracks delivered through this connection; disposed with it, as libwebrtc does. */
+    val remoteTracks: MutableList<MediaStreamTrack> = Collections.synchronizedList(mutableListOf())
+
+    /** Runs at the start of [dispose], before anything is torn down. */
+    @Volatile
+    var onDispose: (() -> Unit)? = null
+
+    override fun getLocalDescription(): SessionDescription? {
+        localDescriptionError?.let { throw it }
+        return localDesc
+    }
+
     override fun setLocalDescription(observer: SdpObserver, sdp: SessionDescription) {
         if (sdp.description.isEmpty()) {
             observer.onSetFailure("empty local description")
@@ -76,6 +111,7 @@ class MockPeerConnection(
 
     override fun getRemoteDescription(): SessionDescription? = remoteDesc
     override fun setRemoteDescription(observer: SdpObserver, sdp: SessionDescription) {
+        setRemoteDescriptionError?.let { throw it }
         if (sdp.description.isEmpty()) {
             observer.onSetFailure("empty remote description")
             return
@@ -150,7 +186,10 @@ class MockPeerConnection(
     }
 
     override fun getSenders(): List<RtpSender> {
-        return emptyList()
+        if (!reportSenders) {
+            return emptyList()
+        }
+        return transceivers.mapNotNull { it.sender }
     }
 
     override fun getReceivers(): List<RtpReceiver> {
@@ -170,10 +209,12 @@ class MockPeerConnection(
     }
 
     override fun removeTrack(sender: RtpSender?): Boolean {
+        removeTrackCount.incrementAndGet()
         return true
     }
 
     override fun addTransceiver(track: MediaStreamTrack): RtpTransceiver {
+        addTransceiverError?.let { throw it }
         val transceiver = MockRtpTransceiver.create(track, RtpTransceiver.RtpTransceiverInit())
         transceivers.add(transceiver)
         return transceiver
@@ -183,6 +224,7 @@ class MockPeerConnection(
         track: MediaStreamTrack,
         init: RtpTransceiver.RtpTransceiverInit?,
     ): RtpTransceiver {
+        addTransceiverError?.let { throw it }
         val transceiver = MockRtpTransceiver.create(track, init ?: RtpTransceiver.RtpTransceiverInit())
         transceivers.add(transceiver)
         return transceiver
@@ -213,6 +255,16 @@ class MockPeerConnection(
     var holdStats = false
     private val heldStatsCallbacks = mutableListOf<RTCStatsCollectorCallback>()
 
+    /** The report [getStats] and [deliverHeldStats] hand out. */
+    @Volatile
+    var statsReport: RTCStatsReport = RTCStatsReport(0, emptyMap())
+
+    private val statsRequests = AtomicInteger()
+
+    /** How many stats requests reached this connection, held ones included. */
+    val statsRequestCount: Int
+        get() = statsRequests.get()
+
     @Volatile
     var isDisposed = false
         private set
@@ -221,15 +273,16 @@ class MockPeerConnection(
         val callbacks = synchronized(heldStatsCallbacks) {
             heldStatsCallbacks.toList().also { heldStatsCallbacks.clear() }
         }
-        callbacks.forEach { it.onStatsDelivered(RTCStatsReport(0, emptyMap())) }
+        callbacks.forEach { it.onStatsDelivered(statsReport) }
     }
 
     override fun getStats(callback: RTCStatsCollectorCallback?) {
+        statsRequests.incrementAndGet()
         if (holdStats && callback != null) {
             synchronized(heldStatsCallbacks) { heldStatsCallbacks.add(callback) }
             return
         }
-        callback?.onStatsDelivered(RTCStatsReport(0, emptyMap()))
+        callback?.onStatsDelivered(statsReport)
     }
 
     override fun setBitrate(min: Int?, current: Int?, max: Int?): Boolean {
@@ -320,6 +373,7 @@ class MockPeerConnection(
     }
 
     override fun dispose() {
+        onDispose?.invoke()
         isDisposed = true
         iceConnectionState = IceConnectionState.CLOSED
         closed = true
@@ -327,6 +381,15 @@ class MockPeerConnection(
 
         transceivers.forEach { t -> t.dispose() }
         transceivers.clear()
+
+        val tracks = synchronized(remoteTracks) {
+            remoteTracks.toList().also { remoteTracks.clear() }
+        }
+        tracks.forEach { track ->
+            if (!track.isDisposed) {
+                track.dispose()
+            }
+        }
     }
 
     override fun getNativePeerConnection(): Long = 0L

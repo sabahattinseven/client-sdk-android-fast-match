@@ -49,20 +49,6 @@ import org.robolectric.RobolectricTestRunner
 @RunWith(RobolectricTestRunner::class)
 class RoomReconnectionMockE2ETest : MockE2ETest() {
 
-    private fun reconnectWebsocket() {
-        wsFactory.listener.onOpen(wsFactory.ws, createOpenResponse(wsFactory.request))
-        val softReconnectParam = wsFactory.request.url
-            .queryParameter(SignalClient.CONNECT_QUERY_RECONNECT)
-            ?.toIntOrNull()
-            ?: 0
-
-        if (softReconnectParam == 0) {
-            simulateMessageFromServer(TestData.JOIN)
-        } else {
-            simulateMessageFromServer(TestData.RECONNECT)
-        }
-    }
-
     @Test
     fun softReconnectSendsSyncState() = runTest {
         room.setReconnectionType(ReconnectType.FORCE_SOFT_RECONNECT)

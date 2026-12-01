@@ -1,5 +1,5 @@
 /*
- * Copyright 2023-2025 LiveKit, Inc.
+ * Copyright 2023-2026 LiveKit, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,6 +16,7 @@
 
 package io.livekit.android.test.mock
 
+import livekit.org.webrtc.MediaStreamTrack
 import livekit.org.webrtc.MockRtpParameters
 import livekit.org.webrtc.RtpParameters
 import livekit.org.webrtc.RtpSender
@@ -25,7 +26,10 @@ import org.mockito.kotlin.whenever
 import java.util.UUID
 
 object MockRtpSender {
-    fun create(id: String = "sender_id"): RtpSender {
+    /**
+     * @param track what [RtpSender.track] returns; null when not given.
+     */
+    fun create(id: String = "sender_id", track: MediaStreamTrack? = null): RtpSender {
         var rtpParameters: RtpParameters = MockRtpParameters(
             transactionId = UUID.randomUUID().toString(),
             degradationPreference = null,
@@ -37,6 +41,9 @@ object MockRtpSender {
         return Mockito.mock(RtpSender::class.java).apply {
             whenever(this.parameters).thenAnswer { rtpParameters }
             whenever(this.id()).thenReturn(id)
+            if (track != null) {
+                whenever(this.track()).thenReturn(track)
+            }
             whenever(this.setParameters(any())).thenAnswer {
                 rtpParameters = it.getArgument(0)
                 true

@@ -46,19 +46,52 @@ class FakeAudioRecordPrewarmer : AudioRecordPrewarmer {
     var stopCount = 0
         private set
 
-    @Synchronized
+    /**
+     * Runs at the start of every [prewarm] call, on the calling thread and outside this fake's
+     * monitor, so it can block a start in flight (inside the gate's lock) without blocking [stop].
+     */
+    @Volatile
+    var onPrewarm: (() -> Unit)? = null
+
+    /**
+     * Runs at the start of every [stop] call, on the calling thread and outside this fake's monitor.
+     */
+    @Volatile
+    var onStop: (() -> Unit)? = null
+
+    /** The thread that made the latest [prewarm] call. */
+    @Volatile
+    var lastPrewarmThread: Thread? = null
+        private set
+
     override fun prewarm(options: LocalAudioTrackOptions): Boolean {
-        prewarmCount++
-        if (canRecord) {
-            isRecording = true
+        lastPrewarmThread = Thread.currentThread()
+        onPrewarm?.invoke()
+        return synchronized(this) {
+            prewarmCount++
+            if (canRecord) {
+                isRecording = true
+            }
+            canRecord
         }
-        return canRecord
     }
 
-    @Synchronized
     override fun stop() {
-        stopCount++
-        isRecording = false
+        onStop?.invoke()
+        synchronized(this) {
+            stopCount++
+            isRecording = false
+        }
+    }
+
+    /**
+     * What libwebrtc does to the recorder by itself, for example when the last send stream goes
+     * away: the recorder stops, but no [stop] call was made, so [stopCount] does not change.
+     */
+    fun simulateNativeStop() {
+        synchronized(this) {
+            isRecording = false
+        }
     }
 }
 

@@ -1,5 +1,5 @@
 /*
- * Copyright 2023-2025 LiveKit, Inc.
+ * Copyright 2023-2026 LiveKit, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -20,9 +20,13 @@ import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.google.protobuf.MessageLite
 import io.livekit.android.room.Room
+import io.livekit.android.room.SignalClient
+import io.livekit.android.test.mock.MockMediaStream
 import io.livekit.android.test.mock.MockPeerConnection
+import io.livekit.android.test.mock.MockRtpReceiver
 import io.livekit.android.test.mock.MockWebSocketFactory
 import io.livekit.android.test.mock.TestData
+import io.livekit.android.test.mock.createMediaStreamId
 import io.livekit.android.test.mock.dagger.DaggerTestLiveKitComponent
 import io.livekit.android.test.mock.dagger.TestCoroutinesModule
 import io.livekit.android.test.mock.dagger.TestLiveKitComponent
@@ -33,7 +37,9 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.launch
 import livekit.LivekitRtc
+import livekit.org.webrtc.MediaStreamTrack
 import livekit.org.webrtc.PeerConnection
+import livekit.org.webrtc.RtpReceiver
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
@@ -120,6 +126,42 @@ abstract class MockE2ETest : BaseTest() {
             .rtcEngine()
             .getSubscriberPeerConnection() as MockPeerConnection
         subPeerConnection.moveToIceConnectionState(PeerConnection.IceConnectionState.FAILED)
+    }
+
+    /**
+     * Opens the socket the latest reconnect attempt created, and answers it as the server would:
+     * a ReconnectResponse for a resume, a JoinResponse for a full reconnect.
+     */
+    fun reconnectWebsocket() {
+        wsFactory.listener.onOpen(wsFactory.ws, createOpenResponse(wsFactory.request))
+        val softReconnectParam = wsFactory.request.url
+            .queryParameter(SignalClient.CONNECT_QUERY_RECONNECT)
+            ?.toIntOrNull()
+            ?: 0
+
+        if (softReconnectParam == 0) {
+            simulateMessageFromServer(TestData.JOIN)
+        } else {
+            simulateMessageFromServer(TestData.RECONNECT)
+        }
+    }
+
+    /**
+     * Delivers [rtcTrack] through the subscriber connection, as the remote track [trackSid] of the
+     * participant [participantSid]. Like libwebrtc, the connection disposes it when it is disposed.
+     */
+    fun addRemoteTrack(
+        rtcTrack: MediaStreamTrack,
+        participantSid: String,
+        trackSid: String,
+        receiver: RtpReceiver = MockRtpReceiver.create(),
+    ) {
+        getSubscriberPeerConnection().remoteTracks.add(rtcTrack)
+        room.onAddTrack(
+            receiver,
+            rtcTrack,
+            arrayOf(MockMediaStream(id = createMediaStreamId(participantSid, trackSid))),
+        )
     }
 
     fun createOpenResponse(request: Request): Response {

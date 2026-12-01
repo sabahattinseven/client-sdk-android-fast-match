@@ -1,5 +1,5 @@
 /*
- * Copyright 2023-2025 LiveKit, Inc.
+ * Copyright 2023-2026 LiveKit, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -19,6 +19,7 @@ package io.livekit.android.test
 import com.google.common.util.concurrent.MoreExecutors
 import io.livekit.android.test.coroutines.TestCoroutineRule
 import io.livekit.android.test.util.LoggingRule
+import io.livekit.android.test.util.UncaughtExceptionRule
 import io.livekit.android.webrtc.peerconnection.overrideExecutorAndDispatcher
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.TestScope
@@ -30,6 +31,13 @@ import org.mockito.junit.MockitoJUnit
 
 @OptIn(ExperimentalCoroutinesApi::class)
 abstract class BaseTest {
+    /**
+     * Fails the test when an exception goes uncaught on any thread while it runs. The outermost
+     * rule, so the other rules and `@After` methods run inside it.
+     */
+    @get:Rule(order = Int.MIN_VALUE)
+    val uncaughtRule = UncaughtExceptionRule()
+
     // Uncomment to enable logging in tests.
     @get:Rule
     var loggingRule = LoggingRule()

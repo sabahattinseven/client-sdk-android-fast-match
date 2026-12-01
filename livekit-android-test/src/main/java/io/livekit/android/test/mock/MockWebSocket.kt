@@ -16,11 +16,14 @@
 
 package io.livekit.android.test.mock
 
+import io.livekit.android.test.util.toSignalRequest
+import livekit.LivekitRtc
 import okhttp3.Request
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import okio.IOException
+import java.util.Collections
 
 class MockWebSocket(
     private val request: Request,
@@ -28,12 +31,21 @@ class MockWebSocket(
     private val onSend: ((ByteString) -> Unit)?,
 ) : WebSocket {
 
+    @Volatile
     var isClosed = false
         private set
 
-    private val mutableSentRequests = mutableListOf<ByteString>()
+    private val mutableSentRequests: MutableList<ByteString> = Collections.synchronizedList(mutableListOf())
     val sentRequests: List<ByteString>
         get() = mutableSentRequests
+
+    /**
+     * The requests sent through this socket so far, decoded, oldest first.
+     */
+    fun sentSignalRequests(): List<LivekitRtc.SignalRequest> {
+        val sent = synchronized(mutableSentRequests) { mutableSentRequests.toList() }
+        return sent.map { it.toSignalRequest() }
+    }
 
     override fun cancel() {
         if (isClosed) {

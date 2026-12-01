@@ -21,18 +21,26 @@ import io.livekit.android.test.mock.MockAudioStreamTrack
 import io.livekit.android.test.mock.MockPeerConnection
 import io.livekit.android.test.mock.MockVideoSource
 import io.livekit.android.test.mock.MockVideoStreamTrack
+import java.util.Collections
 
 class MockPeerConnectionFactory : PeerConnectionFactory(1L) {
     /**
      * Every peer connection this factory has created, oldest first.
      */
-    val peerConnections = mutableListOf<MockPeerConnection>()
+    val peerConnections: MutableList<MockPeerConnection> = Collections.synchronizedList(mutableListOf())
 
     /**
      * When set, creation fails (returns null, as the native factory does) once this many
      * peer connections have been created.
      */
     var peerConnectionLimit: Int? = null
+
+    /**
+     * Runs for every peer connection this factory creates, on the creating thread, before the
+     * connection is handed out. Reaches the connections a reconnect or a room switch creates.
+     */
+    @Volatile
+    var onPeerConnectionCreated: ((MockPeerConnection) -> Unit)? = null
 
     override fun createPeerConnectionInternal(
         rtcConfig: PeerConnection.RTCConfiguration,
@@ -44,7 +52,10 @@ class MockPeerConnectionFactory : PeerConnectionFactory(1L) {
         if (limit != null && peerConnections.size >= limit) {
             return null
         }
-        return MockPeerConnection(rtcConfig, observer).also { peerConnections.add(it) }
+        val peerConnection = MockPeerConnection(rtcConfig, observer)
+        peerConnections.add(peerConnection)
+        onPeerConnectionCreated?.invoke(peerConnection)
+        return peerConnection
     }
 
     override fun createAudioSource(constraints: MediaConstraints?): AudioSource {

@@ -24,6 +24,7 @@ import io.livekit.android.dagger.InternalBindsModule
 import io.livekit.android.dagger.JsonFormatModule
 import io.livekit.android.dagger.LiveKitComponent
 import io.livekit.android.dagger.MemoryModule
+import io.livekit.android.memory.CloseableManager
 import io.livekit.android.room.RTCEngine
 import io.livekit.android.test.mock.MockNetworkCallbackRegistry
 import io.livekit.android.test.mock.MockWebSocketFactory
@@ -53,6 +54,8 @@ interface TestLiveKitComponent : LiveKitComponent {
     fun audioRecordPrewarmer(): FakeAudioRecordPrewarmer
 
     fun audioRecorderGate(): AudioRecorderGate
+
+    fun closeableManager(): CloseableManager
 
     @Component.Factory
     interface Factory {

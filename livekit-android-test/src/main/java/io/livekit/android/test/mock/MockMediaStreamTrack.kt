@@ -1,5 +1,5 @@
 /*
- * Copyright 2023-2024 LiveKit, Inc.
+ * Copyright 2023-2026 LiveKit, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -17,32 +17,66 @@
 package io.livekit.android.test.mock
 
 import livekit.org.webrtc.MediaStreamTrack
+import java.util.concurrent.atomic.AtomicInteger
 
+/**
+ * The message of the [IllegalStateException] libwebrtc throws when a disposed track is used.
+ */
+const val DISPOSED_TRACK_MESSAGE = "MediaStreamTrack has been disposed."
+
+/**
+ * @param strictDisposal when true, the track behaves like a libwebrtc track once disposed: its
+ * methods throw [IllegalStateException] with [DISPOSED_TRACK_MESSAGE], and so does a second
+ * [dispose].
+ */
 class MockMediaStreamTrack(
     val id: String = "id",
     val kind: String = AUDIO_TRACK_KIND,
     var enabled: Boolean = true,
     var state: State = State.LIVE,
+    val strictDisposal: Boolean = false,
 ) : MediaStreamTrack(1L) {
 
+    @Volatile
     var disposed = false
-    override fun id(): String = id
 
-    override fun kind(): String = kind
+    private val kindCallCount = AtomicInteger()
 
-    override fun enabled(): Boolean = enabled
+    /** How many times [kind] was called, including calls that threw. */
+    val kindCalls: Int
+        get() = kindCallCount.get()
+
+    override fun id(): String {
+        checkNotDisposed()
+        return id
+    }
+
+    override fun kind(): String {
+        kindCallCount.incrementAndGet()
+        checkNotDisposed()
+        return kind
+    }
+
+    override fun enabled(): Boolean {
+        checkNotDisposed()
+        return enabled
+    }
 
     override fun setEnabled(enable: Boolean): Boolean {
+        checkNotDisposed()
         enabled = enable
         return true
     }
 
     override fun state(): State {
+        checkNotDisposed()
         return state
     }
 
     override fun dispose() {
-        if (disposed) {
+        if (strictDisposal) {
+            checkNotDisposed()
+        } else if (disposed) {
             throw IllegalStateException("already disposed")
         }
         disposed = true
@@ -50,5 +84,9 @@ class MockMediaStreamTrack(
 
     override fun isDisposed(): Boolean {
         return disposed
+    }
+
+    private fun checkNotDisposed() {
+        check(!(strictDisposal && disposed)) { DISPOSED_TRACK_MESSAGE }
     }
 }

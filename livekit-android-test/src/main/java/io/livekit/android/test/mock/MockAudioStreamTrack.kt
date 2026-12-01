@@ -19,40 +19,77 @@ package io.livekit.android.test.mock
 import livekit.org.webrtc.AudioTrack
 import livekit.org.webrtc.audio.AudioProcessingOptions
 import livekit.org.webrtc.audio.AudioProcessingOptionsResult
+import java.util.concurrent.atomic.AtomicInteger
 
+/**
+ * @param strictDisposal when true, the track behaves like a libwebrtc track once disposed: its
+ * methods throw [IllegalStateException] with [DISPOSED_TRACK_MESSAGE], and so does a second
+ * [dispose].
+ */
 class MockAudioStreamTrack(
     val id: String = "id",
     val kind: String = AUDIO_TRACK_KIND,
     var enabled: Boolean = true,
     var state: State = State.LIVE,
+    val strictDisposal: Boolean = false,
 ) : AudioTrack(1L) {
 
+    @Volatile
     var disposed = false
     var lastAudioProcessingOptions: AudioProcessingOptions? = null
     var audioProcessingOptionsResult: AudioProcessingOptionsResult = AudioProcessingOptionsResult.stored()
 
+    /**
+     * Runs at the start of every [id] call, on the calling thread, before anything else. Lets a
+     * test hold a caller inside `id()`.
+     */
+    @Volatile
+    var onId: (() -> Unit)? = null
+
+    private val kindCallCount = AtomicInteger()
+
+    /** How many times [kind] was called, including calls that threw. */
+    val kindCalls: Int
+        get() = kindCallCount.get()
+
     override fun setAudioProcessingOptions(options: AudioProcessingOptions): AudioProcessingOptionsResult {
+        checkNotDisposed()
         lastAudioProcessingOptions = options
         return audioProcessingOptionsResult
     }
 
-    override fun id(): String = id
+    override fun id(): String {
+        onId?.invoke()
+        checkNotDisposed()
+        return id
+    }
 
-    override fun kind(): String = kind
+    override fun kind(): String {
+        kindCallCount.incrementAndGet()
+        checkNotDisposed()
+        return kind
+    }
 
-    override fun enabled(): Boolean = enabled
+    override fun enabled(): Boolean {
+        checkNotDisposed()
+        return enabled
+    }
 
     override fun setEnabled(enable: Boolean): Boolean {
+        checkNotDisposed()
         enabled = enable
         return true
     }
 
     override fun state(): State {
+        checkNotDisposed()
         return state
     }
 
     override fun dispose() {
-        if (disposed) {
+        if (strictDisposal) {
+            checkNotDisposed()
+        } else if (disposed) {
             throw IllegalStateException("already disposed")
         }
         disposed = true
@@ -61,5 +98,10 @@ class MockAudioStreamTrack(
     override fun isDisposed(): Boolean = disposed
 
     override fun setVolume(volume: Double) {
+        checkNotDisposed()
+    }
+
+    private fun checkNotDisposed() {
+        check(!(strictDisposal && disposed)) { DISPOSED_TRACK_MESSAGE }
     }
 }
