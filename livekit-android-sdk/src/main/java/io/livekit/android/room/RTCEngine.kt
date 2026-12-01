@@ -2046,17 +2046,28 @@ internal constructor(
         publisher?.registerTrackBitrateInfo(cid, trackBitrateInfo)
     }
 
-    internal fun removeTrack(rtcTrack: MediaStreamTrack) {
-        runBlocking {
-            publisher?.withPeerConnection {
-                val senders = this.senders
-                for (sender in senders) {
-                    val t = sender.track() ?: continue
-                    if (t.id() == rtcTrack.id()) {
-                        this@withPeerConnection.removeTrack(sender)
+    /**
+     * Removes the publisher's senders of the local track whose recorded id is [rtcTrackId]. Takes
+     * the id rather than the track, which the app may have disposed by now. A failure is logged:
+     * the unpublish that calls this must not stop half way.
+     */
+    internal fun removeTrack(rtcTrackId: String) {
+        try {
+            runBlocking {
+                publisher?.withPeerConnection {
+                    for (sender in this.senders) {
+                        // The sender's own wrapper, alive as long as this peer connection, which is
+                        // disposed on this thread only.
+                        if (sender.track()?.id() == rtcTrackId) {
+                            this@withPeerConnection.removeTrack(sender)
+                        }
                     }
                 }
             }
+        } catch (e: Exception) {
+            // Not rethrown even when it is a cancellation: this runBlocking has no parent, so a
+            // cancellation coming out of it is never the caller's own.
+            LKLog.w(e) { "Failed to remove track $rtcTrackId from the publisher, skipping." }
         }
     }
 

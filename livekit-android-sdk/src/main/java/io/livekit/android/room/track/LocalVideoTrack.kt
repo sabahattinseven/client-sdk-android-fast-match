@@ -88,7 +88,16 @@ constructor(
         private set
 
     override var rtcTrack: livekit.org.webrtc.VideoTrack = rtcTrack
-        internal set
+        internal set(value) {
+            rtcTrackId = value.idOrNull()
+            field = value
+        }
+
+    init {
+        // Not in Track's initializer, which runs before this class's rtcTrack field is set. The
+        // property initializer above bypasses the setter, so the constructor parameter is read here.
+        rtcTrackId = rtcTrack.idOrNull()
+    }
 
     internal var codec: String? = null
     private var subscribedCodecs: List<SubscribedCodec>? = null
@@ -460,6 +469,7 @@ constructor(
         val simulcastTrackInfo = SimulcastTrackInfo(
             codec = codec.codecName,
             rtcTrack = rtcTrack,
+            rtcTrackId = rtcTrackId,
             encodings = encodings,
         )
         simulcastCodecs[codec] = simulcastTrackInfo
@@ -581,6 +591,8 @@ constructor(
 internal data class SimulcastTrackInfo(
     var codec: String,
     var rtcTrack: MediaStreamTrack,
+    /** The [Track.rtcTrackId] of [rtcTrack]: the cid to publish this codec under. */
+    val rtcTrackId: String?,
     var sender: RtpSender? = null,
     var transceiver: RtpTransceiver? = null,
     var encodings: List<RtpParameters.Encoding>? = null,

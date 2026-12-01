@@ -21,6 +21,10 @@ import io.livekit.android.room.Room
 import io.livekit.android.test.mock.MockPeerConnection
 import io.livekit.android.test.mock.MockVideoStreamTrack
 import io.livekit.android.test.mock.TestData
+import io.livekit.android.test.mock.room.track.createMockLocalAudioTrack
+import io.livekit.android.test.util.addTrackMonitorForTest
+import io.livekit.android.test.util.awaitBounded
+import io.livekit.android.test.util.isBlockedEnteringAddTrack
 import io.livekit.android.test.util.lockForTest
 import io.livekit.android.test.util.parkedRepublishesForTest
 import io.livekit.android.test.util.queuedRequestsForTest
@@ -41,6 +45,10 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
 
 /**
  * The [MockE2ETest] harness reaches what the tests that rely on it assume.
@@ -136,6 +144,30 @@ class MockE2EHarnessTest : MockE2ETest() {
         val publication = room.remoteParticipants.values.first().videoTrackPublications.first().first
         assertSame(rtcTrack, publication.track?.rtcTrack)
         assertEquals(listOf<MediaStreamTrack>(rtcTrack), getSubscriberPeerConnection().remoteTracks.toList())
+    }
+
+    @Test
+    fun holdingTheAddTrackMonitorStopsAPublishBeforeItsAddTrack() = runTest {
+        connect()
+        val engine = component.rtcEngine()
+        val monitor = engine.addTrackMonitorForTest()
+        val publishingThread = Thread.currentThread()
+        val holding = CountDownLatch(1)
+        val requestsWhileHeld = AtomicReference<List<LivekitRtc.SignalRequest>>()
+        val holder = thread(name = "holder") {
+            synchronized(monitor) {
+                holding.countDown()
+                awaitBounded { isBlockedEnteringAddTrack(publishingThread) }
+                requestsWhileHeld.set(engine.client.queuedRequestsForTest() + wsFactory.ws.sentSignalRequests())
+            }
+        }
+        assertTrue(holding.await(5, TimeUnit.SECONDS))
+
+        assertTrue(room.localParticipant.publishAudioTrack(createMockLocalAudioTrack()))
+
+        holder.join(5_000)
+        assertFalse(holder.isAlive)
+        assertTrue(checkNotNull(requestsWhileHeld.get()).none { it.hasAddTrack() })
     }
 
     @Test

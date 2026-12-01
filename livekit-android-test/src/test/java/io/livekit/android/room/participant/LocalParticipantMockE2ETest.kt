@@ -35,6 +35,7 @@ import io.livekit.android.room.track.LocalVideoTrackOptions
 import io.livekit.android.room.track.ScreenSharePresets
 import io.livekit.android.room.track.Track
 import io.livekit.android.room.track.TrackException
+import io.livekit.android.room.track.TrackPublication
 import io.livekit.android.room.track.VideoCaptureParameter
 import io.livekit.android.room.track.VideoCodec
 import io.livekit.android.room.track.VideoPreset169
@@ -42,6 +43,7 @@ import io.livekit.android.test.MockE2ETest
 import io.livekit.android.test.assert.assertIsClassList
 import io.livekit.android.test.coroutines.toListUntilSignal
 import io.livekit.android.test.events.EventCollector
+import io.livekit.android.test.mock.MockAudioStreamTrack
 import io.livekit.android.test.mock.MockDataChannel
 import io.livekit.android.test.mock.MockEglBase
 import io.livekit.android.test.mock.MockRTCThreadToken
@@ -1276,6 +1278,61 @@ class LocalParticipantMockE2ETest : MockE2ETest() {
         assertFalse("the failed publish left the recorder running", recorder.isRecording)
         val failures = events.stopCollecting().filterIsInstance<ParticipantEvent.LocalTrackPublicationFailed>()
         assertEquals(2, failures.count { it.e.message == "Failed to add the sender" })
+    }
+
+    /**
+     * A publish takes its cid from the id the track recorded when it was created: reading a
+     * track's id calls into a native object that another thread may be disposing.
+     */
+    @Test
+    fun publishMakesNoNativeCallForItsTrackId() = runTest {
+        connect()
+        val rtcTrack = MockAudioStreamTrack(id = "cached_cid")
+        val track = createMockLocalAudioTrack(mediaTrack = rtcTrack)
+        var idCalls = 0
+        rtcTrack.onId = { idCalls++ }
+
+        assertTrue(room.localParticipant.publishAudioTrack(track))
+
+        assertEquals(0, idCalls)
+        assertTrue(wsFactory.ws.sentSignalRequests().any { it.hasAddTrack() && it.addTrack.cid == "cached_cid" })
+    }
+
+    /**
+     * The resume's SyncState lists every published track by cid, including one the app disposed
+     * while it was still published.
+     */
+    @Test
+    fun publishTracksInfoNeedsNoNativeCallOnADisposedTrack() = runTest {
+        connect()
+        val cid = TestData.LOCAL_TRACK_PUBLISHED.trackPublished.cid
+        val rtcTrack = MockAudioStreamTrack(id = cid, strictDisposal = true)
+        assertTrue(room.localParticipant.publishAudioTrack(createMockLocalAudioTrack(mediaTrack = rtcTrack)))
+
+        rtcTrack.dispose()
+
+        assertEquals(listOf(cid), room.localParticipant.publishTracksInfo().map { it.cid })
+    }
+
+    /**
+     * Unpublishing a track the app disposed underneath its publication still removes its sender,
+     * and neither throws into the app nor leaves the publication behind.
+     */
+    @Test
+    fun unpublishingATrackDisposedUnderneathItDoesNotThrow() = runTest {
+        connect()
+        val publisher = getPublisherPeerConnection()
+        publisher.reportSenders = true
+        val rtcTrack = MockAudioStreamTrack(id = "disposed_underneath", strictDisposal = true)
+        val track = createMockLocalAudioTrack(mediaTrack = rtcTrack)
+        assertTrue(room.localParticipant.publishAudioTrack(track))
+        val removedBefore = publisher.removeTrackCount.get()
+
+        rtcTrack.dispose()
+        room.localParticipant.unpublishTrack(track)
+
+        assertEquals(emptyMap<String, TrackPublication>(), room.localParticipant.trackPublications)
+        assertEquals(removedBefore + 1, publisher.removeTrackCount.get())
     }
 
     @Test

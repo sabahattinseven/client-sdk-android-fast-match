@@ -28,7 +28,9 @@ import io.livekit.android.test.mock.MockRTCThreadToken
 import io.livekit.android.test.mock.MockVideoCapturer
 import io.livekit.android.test.mock.MockVideoStreamTrack
 import io.livekit.android.test.mock.room.track.createMockLocalAudioTrack
+import io.livekit.android.test.util.addTrackMonitorForTest
 import io.livekit.android.test.util.awaitBounded
+import io.livekit.android.test.util.isBlockedEnteringAddTrack
 import io.livekit.android.test.util.lockForTest
 import io.livekit.android.test.util.parkedRepublishesForTest
 import io.livekit.android.test.util.queuedRequestsForTest
@@ -52,6 +54,8 @@ import org.junit.runner.RunWith
 import org.mockito.Mockito.mock
 import org.robolectric.RobolectricTestRunner
 import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
@@ -140,28 +144,21 @@ class RepublishTeardownMockE2ETest : MockE2ETest() {
     }
 
     /**
-     * The same race without the recorder: close() runs to completion while the republish reads
-     * its track, after the connection checks. The republish ends as a cancellation, so the
-     * publication stays parked even without retained media, and it sends no AddTrack.
+     * The same race without the recorder: close() runs to completion while the republish is past
+     * its connection checks, about to request its AddTrack. The republish ends as a cancellation,
+     * so the publication stays parked even without retained media, and it sends no AddTrack.
      */
     @Test
-    fun closeWhileRepublishReadsTheTrackIdEndsAsCancellation() = runTest {
+    fun closeAfterTheRepublishPassedItsConnectionChecksEndsAsCancellation() = runTest {
         connect()
         val engine = component.rtcEngine()
-        val rtcTrack = MockAudioStreamTrack(id = "republished_cid")
-        val track = createMockLocalAudioTrack(mediaTrack = rtcTrack)
+        val track = createMockLocalAudioTrack(mediaTrack = MockAudioStreamTrack(id = "republished_cid"))
         assertTrue(room.localParticipant.publishAudioTrack(track))
         room.localParticipant.prepareForFullReconnect()
 
         val republishJob = AtomicReference<Job>()
-        val closedWhileReading = AtomicBoolean(false)
-        rtcTrack.onId = {
-            rtcTrack.onId = null
-            republishJob.get().cancel()
-            val closer = thread(name = "closer") { engine.close() }
-            closer.join(5_000)
-            closedWhileReading.set(!closer.isAlive && engine.publisher == null)
-        }
+        // close() cancels the reconnect job before it tears the session down.
+        val closer = closeWhenThePublishEntersAddTrack(Thread.currentThread()) { republishJob.get().cancel() }
         val outcome = AtomicReference<Throwable>()
         val scope = engineLikeScope()
         try {
@@ -175,7 +172,7 @@ class RepublishTeardownMockE2ETest : MockE2ETest() {
                 }
             }.join()
 
-            assertTrue(closedWhileReading.get())
+            assertTrue(closer.awaitClosedInTheWindow())
             assertEquals(emptyList<Throwable>(), uncaught.toList())
             assertTrue(outcome.get() is CancellationException)
             assertEquals(listOf(track), room.localParticipant.parkedRepublishesForTest()?.map { it.track })
@@ -186,27 +183,54 @@ class RepublishTeardownMockE2ETest : MockE2ETest() {
     }
 
     /**
-     * A publish nobody cancelled, such as an app publish, whose session closes while it reads its
-     * track: it fails like any publish without a connection, by returning false.
+     * A publish nobody cancelled, such as an app publish, whose session closes after its connection
+     * checks: it fails like any publish without a connection, by returning false.
      */
     @Test
-    fun publishWhoseSessionClosesWhileReadingTheTrackIdReturnsFalse() = runTest {
+    fun publishWhoseSessionClosesAfterItsConnectionChecksReturnsFalse() = runTest {
         connect()
-        val engine = component.rtcEngine()
-        val rtcTrack = MockAudioStreamTrack(id = "published_cid")
-        val track = createMockLocalAudioTrack(mediaTrack = rtcTrack)
-        val closedWhileReading = AtomicBoolean(false)
-        rtcTrack.onId = {
-            rtcTrack.onId = null
-            val closer = thread(name = "closer") { engine.close() }
-            closer.join(5_000)
-            closedWhileReading.set(!closer.isAlive && engine.publisher == null)
-        }
+        val track = createMockLocalAudioTrack(mediaTrack = MockAudioStreamTrack(id = "published_cid"))
+        val closer = closeWhenThePublishEntersAddTrack(Thread.currentThread())
 
         val published = room.localParticipant.publishAudioTrack(track)
 
-        assertTrue(closedWhileReading.get())
+        assertTrue(closer.awaitClosedInTheWindow())
         assertFalse(published)
+    }
+
+    /**
+     * A close() on its own thread, timed to land while a publish is past its connection checks and
+     * has not requested its AddTrack yet.
+     */
+    private class WindowCloser(private val thread: Thread, private val closedInTheWindow: AtomicBoolean) {
+        /** Waits for the close to finish. True when it ran entirely while the publish was held. */
+        fun awaitClosedInTheWindow(): Boolean {
+            thread.join(5_000)
+            return !thread.isAlive && closedInTheWindow.get()
+        }
+    }
+
+    /**
+     * Holds the monitor RTCEngine.addTrack enters first, waits until the publish on
+     * [publishingThread] blocks there, runs [beforeClose] and close() to completion, and only then
+     * lets the publish go on.
+     */
+    private fun closeWhenThePublishEntersAddTrack(publishingThread: Thread, beforeClose: () -> Unit = {}): WindowCloser {
+        val engine = component.rtcEngine()
+        val monitor = engine.addTrackMonitorForTest()
+        val holding = CountDownLatch(1)
+        val closedInTheWindow = AtomicBoolean(false)
+        val closer = thread(name = "closer") {
+            synchronized(monitor) {
+                holding.countDown()
+                awaitBounded(message = "The publish entering addTrack") { isBlockedEnteringAddTrack(publishingThread) }
+                beforeClose()
+                engine.close()
+                closedInTheWindow.set(engine.publisher == null && isBlockedEnteringAddTrack(publishingThread))
+            }
+        }
+        assertTrue(holding.await(5, TimeUnit.SECONDS))
+        return WindowCloser(closer, closedInTheWindow)
     }
 
     /**

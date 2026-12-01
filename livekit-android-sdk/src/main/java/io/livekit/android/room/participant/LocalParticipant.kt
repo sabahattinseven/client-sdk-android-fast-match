@@ -800,10 +800,10 @@ internal constructor(
             track.clearSimulcastCodecs()
         }
 
-        val cid = try {
-            track.rtcTrack.id()
-        } catch (e: Exception) {
-            onPublishFailure(TrackException.PublishException("Failed to get track id", e))
+        // The id recorded with the track: reading rtcTrack's own id would call into a native track
+        // that another thread may be disposing.
+        val cid = track.rtcTrackId ?: run {
+            onPublishFailure(TrackException.PublishException("Failed to get track id"))
             return null
         }
 
@@ -1191,7 +1191,7 @@ internal constructor(
 
         val detachesSender = engine.connectionState == ConnectionState.CONNECTED
         if (detachesSender) {
-            engine.removeTrack(track.rtcTrack)
+            track.rtcTrackId?.let { engine.removeTrack(it) }
 
             // Each publish creates a new transceiver, plus one per backup codec. Removing the
             // track from its sender doesn't release them, so they would otherwise be retained
@@ -1839,10 +1839,11 @@ internal constructor(
 
 internal fun LocalParticipant.publishTracksInfo(): List<LivekitRtc.TrackPublishedResponse> {
     return trackPublications.values.mapNotNull { trackPub ->
-        val track = trackPub.track ?: return@mapNotNull null
+        // The recorded id: the app may have disposed a track that is still published.
+        val cid = trackPub.track?.rtcTrackId ?: return@mapNotNull null
 
         LivekitRtc.TrackPublishedResponse.newBuilder()
-            .setCid(track.rtcTrack.id())
+            .setCid(cid)
             .setTrack(trackPub.trackInfo)
             .build()
     }

@@ -22,6 +22,7 @@ import io.livekit.android.room.track.RemoteTrackPublication
 import io.livekit.android.room.track.Track
 import io.livekit.android.test.MockE2ETest
 import io.livekit.android.test.events.EventCollector
+import io.livekit.android.test.mock.MockAudioStreamTrack
 import io.livekit.android.test.mock.MockDataChannel
 import io.livekit.android.test.mock.MockMediaStream
 import io.livekit.android.test.mock.MockRtpReceiver
@@ -352,6 +353,30 @@ class RoomReconnectionMockE2ETest : MockE2ETest() {
     }
 
     private fun isQueuedMuteSent() = wsFactory.ws.sentSignalRequests().any { it.hasMute() && it.mute.sid == QUEUED_DURING_RESUME }
+
+    /**
+     * A resume lists every published track in its SyncState, including one the app disposed while
+     * it was still published: building the SyncState makes no call into the track.
+     */
+    @Test
+    fun resumeListsATrackTheAppDisposedInItsSyncState() = runTest {
+        room.setReconnectionType(ReconnectType.FORCE_SOFT_RECONNECT)
+        connect()
+        val rtcTrack = MockAudioStreamTrack(id = "disposed_by_the_app", strictDisposal = true)
+        assertTrue(room.localParticipant.publishAudioTrack(createMockLocalAudioTrack(mediaTrack = rtcTrack)))
+        rtcTrack.dispose()
+
+        disconnectPeerConnection()
+        testScheduler.advanceTimeBy(1000)
+        reconnectWebsocket()
+        connectPeerConnection()
+        advanceUntilIdle()
+
+        val syncStates = wsFactory.ws.sentSignalRequests().filter { it.hasSyncState() }
+        assertEquals(listOf(listOf("disposed_by_the_app")), syncStates.map { request -> request.syncState.publishTracksList.map { it.cid } })
+        assertEquals(emptyList<Throwable>(), uncaughtRule.uncaught)
+        assertEquals(Room.State.CONNECTED, room.state)
+    }
 
     /**
      * A resumed session whose SyncState cannot be built has a stale server view. The attempt counts

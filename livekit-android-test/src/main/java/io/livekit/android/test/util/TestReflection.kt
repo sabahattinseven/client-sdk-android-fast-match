@@ -57,6 +57,25 @@ fun RTCEngine.reconnectingJobForTest(): Job? =
     readPrivateField(RTCEngine::class.java, "reconnectingJob") as Job?
 
 /**
+ * The monitor [RTCEngine.addTrack] enters first, before it registers its waiter and sends the
+ * AddTrack. A thread that holds it stops every publish there, after the publish's connection checks.
+ * See [isBlockedEnteringAddTrack].
+ */
+fun RTCEngine.addTrackMonitorForTest(): Any =
+    checkNotNull(readPrivateField(RTCEngine::class.java, "pendingTrackResolvers"))
+
+/**
+ * Whether [thread] is blocked entering the monitor of [addTrackMonitorForTest].
+ */
+fun isBlockedEnteringAddTrack(thread: Thread): Boolean {
+    if (thread.state != Thread.State.BLOCKED) {
+        return false
+    }
+    val top = thread.stackTrace.firstOrNull() ?: return false
+    return top.className == RTCEngine::class.java.name && top.methodName.startsWith("addTrack")
+}
+
+/**
  * Blocks the calling thread, polling [condition] every millisecond, until it holds. Fails with
  * [message] when it does not hold within [timeoutMs] of real time.
  */

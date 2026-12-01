@@ -19,6 +19,7 @@ package io.livekit.android.room.metrics
 import io.livekit.android.room.RTCEngine
 import io.livekit.android.room.Room
 import io.livekit.android.room.participant.Participant
+import io.livekit.android.room.track.Track
 import io.livekit.android.util.LKLog
 import io.livekit.android.util.rethrowIfCancellationSignal
 import kotlinx.coroutines.coroutineScope
@@ -121,11 +122,11 @@ private fun findPublisherVideoStats(strings: MutableList<String>, room: Room, re
     val videoTracks = report.statsMap
         .values
         .filter { stat -> stat.type == "outbound-rtp" && stat.members["kind"] == "video" }
-        .mapNotNull { stat -> stat to getPublishVideoTrackSid(room, mediaSources, stat) }
+        .mapNotNull { stat -> getPublishVideoTrackSid(room, mediaSources, stat)?.let { trackSid -> stat to trackSid } }
 
     val metrics = videoTracks
         .flatMap { (stat, trackSid) ->
-            val durations = stat.members["qualityLimitationDurations"] as? Map<*, *> ?: return emptyList()
+            val durations = stat.members["qualityLimitationDurations"] as? Map<*, *> ?: return@flatMap emptyList()
             val rid = stat.members["rid"] as? String
             qualityLimitations.mapNotNull { (label, key) ->
                 val duration = durations[key] as? Number ?: return@mapNotNull null
@@ -148,18 +149,18 @@ private fun findPublisherVideoStats(strings: MutableList<String>, room: Room, re
  * The track sid isn't available on outbound-rtp stats, so we cross-reference against
  * the MediaSource trackIdentifier (which is a locally generated id), and then look up
  * the local published track for the sid.
+ *
+ * Compares the ids the tracks recorded: a published track may already be disposed, and
+ * reading its id from libwebrtc then throws (or, racing the dispose, reads freed memory).
  */
 private fun getPublishVideoTrackSid(room: Room, mediaSources: List<RTCStats>, videoTrack: RTCStats): String? {
     val mediaSourceId = videoTrack.members["mediaSourceId"] ?: return null
     val mediaSource = mediaSources.firstOrNull { m -> m.id == mediaSourceId } ?: return null
-    val trackIdentifier = mediaSource.members["trackIdentifier"] ?: return null
+    val trackIdentifier = mediaSource.members["trackIdentifier"] as? String ?: return null
 
-    val trackPubPair = room.localParticipant.videoTrackPublications
-        .firstOrNull { (_, track) -> track?.rtcTrack?.id() == trackIdentifier } ?: return null
-
-    val (publication) = trackPubPair
-
-    return publication.sid
+    return room.localParticipant.trackPublications.values
+        .firstOrNull { publication -> publication.kind == Track.Kind.VIDEO && publication.track?.rtcTrackId == trackIdentifier }
+        ?.sid
 }
 
 private fun findSubscriberAudioStats(strings: MutableList<String>, report: RTCStatsReport, participantIdentity: Participant.Identity?): List<TimeSeriesMetric> {
@@ -301,7 +302,7 @@ private fun createTimeSeries(
 }
 
 private fun Number.microToMilli(): Long {
-    return TimeUnit.MILLISECONDS.convert(this.toLong(), TimeUnit.MILLISECONDS)
+    return TimeUnit.MICROSECONDS.toMillis(this.toLong())
 }
 
 private enum class RTCMetric(val protoLabel: MetricLabel, val statKey: String) {

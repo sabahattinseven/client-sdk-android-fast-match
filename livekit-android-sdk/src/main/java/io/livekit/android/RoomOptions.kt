@@ -51,4 +51,11 @@ data class RoomOptions(
      * @see [Room.reconnectPolicy]
      */
     val reconnectPolicy: ReconnectPolicy? = null,
+
+    /**
+     * @see [Room.enableMetrics]
+     *
+     * Null leaves the room's current setting unchanged.
+     */
+    val enableMetrics: Boolean? = null,
 )

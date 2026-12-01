@@ -18,6 +18,7 @@ package io.livekit.android.room.track
 
 import io.livekit.android.events.BroadcastEventBus
 import io.livekit.android.events.TrackEvent
+import io.livekit.android.util.LKLog
 import io.livekit.android.util.flowDelegate
 import io.livekit.android.webrtc.RTCStatsGetter
 import io.livekit.android.webrtc.getStats
@@ -62,6 +63,15 @@ abstract class Track(
 
     internal val isDisposed
         get() = rtcTrack.isDisposed
+
+    /**
+     * The id of [rtcTrack], recorded by local tracks whenever [rtcTrack] is assigned. Reading it
+     * makes no call into libwebrtc, so it is safe on any thread and keeps returning the id after
+     * [rtcTrack] has been disposed. Null for remote tracks, and for a local track whose rtcTrack
+     * was already disposed when it was assigned.
+     */
+    @Volatile
+    internal var rtcTrackId: String? = null
 
     /**
      * Return the [RTCStatsReport] for this track, or null if none is available.
@@ -218,6 +228,19 @@ abstract class Track(
                 action(rtcTrack)
             }
         } ?: defaultValue
+    }
+}
+
+/**
+ * The id of this track, or null when it is already disposed. Only for a track that nothing else
+ * disposes at the same time, such as one being assigned to a [Track].
+ */
+internal fun MediaStreamTrack.idOrNull(): String? {
+    return try {
+        id()
+    } catch (e: IllegalStateException) {
+        LKLog.w(e) { "Track was disposed before its id could be read." }
+        null
     }
 }
 

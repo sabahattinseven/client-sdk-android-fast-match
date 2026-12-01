@@ -300,9 +300,24 @@ constructor(
         private set
 
     /**
-     * @suppress
+     * Whether the room sends client quality metrics to the server. Once a second it reads stats
+     * from both peer connections and sends what it finds (video freezes and pauses, audio
+     * concealment, jitter buffer, publisher quality limitation) as a reliable data packet.
+     * LiveKit Cloud uses them for analytics.
+     *
+     * The packets go over the reliable data channel, so they use its sequence numbers and resume
+     * buffer. When the server makes the subscriber connection primary, sending one also brings up
+     * the publisher connection, even if nothing is published.
+     *
+     * Read when [connect] or [switchRoom] completes, so a change takes effect at the next
+     * [connect] or [switchRoom].
+     *
+     * Defaults to true. Can also be set with [RoomOptions.enableMetrics]:
+     * ```
+     * val room = LiveKit.create(appContext, RoomOptions(enableMetrics = false))
+     * ```
      */
-    @VisibleForTesting
+    @Volatile
     var enableMetrics: Boolean = true
 
     /**
@@ -464,6 +479,7 @@ constructor(
             videoTrackPublishDefaults = videoTrackPublishDefaults,
             screenShareTrackCaptureDefaults = screenShareTrackCaptureDefaults,
             screenShareTrackPublishDefaults = screenShareTrackPublishDefaults,
+            enableMetrics = enableMetrics,
         )
 
     /**
@@ -873,6 +889,9 @@ constructor(
         }
         options.reconnectPolicy?.let {
             reconnectPolicy = it
+        }
+        options.enableMetrics?.let {
+            enableMetrics = it
         }
         adaptiveStream = options.adaptiveStream
         dynacast = options.dynacast

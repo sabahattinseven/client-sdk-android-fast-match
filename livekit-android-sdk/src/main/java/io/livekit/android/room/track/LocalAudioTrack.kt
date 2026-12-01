@@ -90,6 +90,10 @@ constructor(
     // The recorder hold of the publication that carries this track, given back on unpublish.
     private val recorderHold = AtomicReference<AudioRecorderGate.Hold?>(null)
 
+    init {
+        rtcTrackId = mediaTrack.idOrNull()
+    }
+
     /**
      * The current capture processing options for this track.
      *
