@@ -25,7 +25,9 @@ import com.vdurmont.semver4j.Semver
 import io.livekit.android.ConnectOptions
 import io.livekit.android.RoomOptions
 import io.livekit.android.audio.AudioRecorderGate
+import io.livekit.android.coroutines.closeableSdkCoroutineScope
 import io.livekit.android.coroutines.reportContainedFailure
+import io.livekit.android.coroutines.sdkCoroutineScope
 import io.livekit.android.dagger.InjectionNames
 import io.livekit.android.e2ee.DataPacketCryptorManager
 import io.livekit.android.e2ee.E2EEManager
@@ -67,6 +69,7 @@ import io.livekit.android.webrtc.peerconnection.launchBlockingOnRTCThread
 import io.livekit.android.webrtc.toProtoSessionDescription
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -105,6 +108,8 @@ import livekit.org.webrtc.RtpTransceiver
 import livekit.org.webrtc.RtpTransceiver.RtpTransceiverInit
 import livekit.org.webrtc.SessionDescription
 import java.nio.ByteBuffer
+import java.util.Collections
+import java.util.WeakHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.LockSupport
 import java.util.concurrent.locks.ReentrantLock
@@ -278,6 +283,20 @@ internal constructor(
 
     @Volatile
     private var hasPublished = false
+
+    /**
+     * Ends a session after an unhandled failure in one of its coroutines, see
+     * [onSessionCoroutineFailed]. Outlives sessions: no close cancels it.
+     */
+    private val failureScope = sdkCoroutineScope(FAILURE_SCOPE_NAME, ioDispatcher)
+
+    /**
+     * The coroutines that full reconnects cancelled to tear their old transport down. One that fails
+     * while it unwinds was working for that transport, and must not end the session the reconnect
+     * recovers. Held weakly: an entry goes away with its job.
+     */
+    private val cancelledByFullReconnect: MutableSet<Job> =
+        Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap<Job, Boolean>()))
 
     /**
      * The scope of the open session's coroutines, the reconnect job among them. Replaced under
@@ -577,7 +596,7 @@ internal constructor(
                         reliableDataChannelManager = dataChannelManager
                         dataChannel.registerObserver(dataChannelManager)
                         reliableBufferedAmountJob?.cancel()
-                        reliableBufferedAmountJob = coroutineScope.launch {
+                        reliableBufferedAmountJob = coroutineScope.launch(CoroutineName("RTCEngine.bufferedAmount")) {
                             dataChannelManager::bufferedAmount.flow.collect { bufferedAmount ->
                                 synchronized(reliableStateLock) {
                                     reliableMessageBuffer.trim(bufferedAmount)
@@ -722,10 +741,12 @@ internal constructor(
      * The body of [close]. When called by the reconnect job giving up ([selfClosingJob] set), it
      * closes only the session the job belongs to, and backs off from a close() already under way.
      *
+     * @param expectedSessionJob when set, closes the session only while this is still the open
+     * session's job: a failure of an ended session's coroutine must not close the next session.
      * @return the session this call closed, even when a later step of its teardown failed; null
      * when it closed nothing.
      */
-    internal fun closeSession(reason: String): ClosedSession? {
+    internal fun closeSession(reason: String, expectedSessionJob: Job? = null): ClosedSession? {
         // Held back until the teardown is done: with the flag set, every blocking step below would
         // throw at once and leave the session half closed.
         val wasInterrupted = Thread.interrupted()
@@ -740,6 +761,10 @@ internal constructor(
                 }
                 if (self != null && !isSessionCoroutine(self)) {
                     // A reconnect job of an earlier session never closes a newer one.
+                    return null
+                }
+                if (expectedSessionJob != null && coroutineScope.coroutineContext.job !== expectedSessionJob) {
+                    // The expected session has ended already, and whoever ended it reports it.
                     return null
                 }
                 LKLog.v { "Close - $reason" }
@@ -806,7 +831,73 @@ internal constructor(
     private fun isSessionCoroutine(job: Job): Boolean =
         coroutineScope.coroutineContext.job.children.any { it === job }
 
-    private fun newSessionScope() = CloseableCoroutineScope(SupervisorJob() + ioDispatcher)
+    /**
+     * A scope for a new session's coroutines. One of them that fails ends that session, see
+     * [onSessionCoroutineFailed].
+     */
+    private fun newSessionScope(): CloseableCoroutineScope {
+        val sessionJob = SupervisorJob()
+        return closeableSdkCoroutineScope(SESSION_SCOPE_NAME, ioDispatcher, sessionJob) { context, _ ->
+            onSessionCoroutineFailed(sessionJob, context[Job])
+        }
+    }
+
+    /**
+     * Ends the session of [sessionJob] after its coroutine [failedJob] failed, unless that session
+     * has ended already. The engine's coroutines are the session (reconnect, offers and answers,
+     * negotiation): after one of them failed the transport is in an unknown state, and a disconnect
+     * the app handles beats a session that silently stalls.
+     *
+     * Called by the session scope's exception handler, on the failed coroutine's thread and before
+     * that coroutine has completed. A close waits for the session's coroutines, so the work goes to
+     * [failureScope], which first waits for the failed coroutine to complete.
+     */
+    private fun onSessionCoroutineFailed(sessionJob: Job, failedJob: Job?) {
+        failureScope.launch(CoroutineName("RTCEngine.failSession")) {
+            failedJob?.join()
+            if (failedJob != null && failedJob in cancelledByFullReconnect) {
+                LKLog.w { "Work for a transport that a full reconnect replaced failed; the session goes on." }
+                return@launch
+            }
+            endFailedSession(sessionJob)
+        }
+    }
+
+    /**
+     * Closes the session of [sessionJob] if it is still open, then reports it outside the session
+     * lock: the report takes the room's state lock.
+     *
+     * The session is marked closed before its teardown begins, so a teardown that an [Error] stops
+     * partway has still closed it, and no one else would report it. It is reported all the same, and
+     * the Error is rethrown after the report.
+     */
+    private fun endFailedSession(sessionJob: Job) {
+        if (!lockSessionLifecycle(selfClosingJob.get())) {
+            return
+        }
+        var teardownError: Throwable? = null
+        val closed = try {
+            val wasOpen = !isClosed
+            val owner = ownerSessionId
+            try {
+                closeSession("Internal error", expectedSessionJob = sessionJob)
+            } catch (t: Throwable) {
+                teardownError = t
+                // The lock is held throughout: only this call can have marked the session closed.
+                ClosedSession(owner).takeIf { wasOpen && isClosed }
+            }
+        } finally {
+            sessionLifecycleLock.unlock()
+        }
+        if (closed != null) {
+            try {
+                listener?.onEngineDisconnected(DisconnectReason.UNKNOWN_REASON, closed.ownerSessionId)
+            } catch (e: Exception) {
+                reportContainedFailure(FAILURE_SCOPE_NAME, e) { "Failed to report a session that ended after an internal error." }
+            }
+        }
+        teardownError?.let { throw it }
+    }
 
     /**
      * Runs one step of a session teardown, so that a step that fails cannot skip the ones after
@@ -955,6 +1046,8 @@ internal constructor(
      * @param excluding a coroutine not to wait for: the caller, when it runs in [scope].
      * @param alsoWaitFor a coroutine to wait for as well, a child of [scope] or not: the reconnect
      * job is registered only after it has started.
+     * @param cancelFirst cancels them first, for a full reconnect, which tears the transport down
+     * while the session goes on. They are remembered in [cancelledByFullReconnect].
      */
     private suspend fun drainInFlightJobs(
         scope: CloseableCoroutineScope,
@@ -970,6 +1063,8 @@ internal constructor(
             return
         }
         if (cancelFirst) {
+            // Before the cancel: a coroutine can fail as it unwinds, and its failure is checked here.
+            cancelledByFullReconnect.addAll(inFlight)
             inFlight.forEach { it.cancel() }
         }
         try {
@@ -1007,7 +1102,7 @@ internal constructor(
         // The job's own session. A close or a switch replaces the field, and the job, cancelled by
         // then, must not reach into the next session.
         val sessionScope = coroutineScope
-        val job = sessionScope.launch {
+        val job = sessionScope.launch(CoroutineName("RTCEngine.reconnect")) {
             var hasResumedOnce = false
             var hasReconnectedOnce = false
 
@@ -1296,7 +1391,7 @@ internal constructor(
             return
         }
 
-        coroutineScope.launch {
+        coroutineScope.launch(CoroutineName("RTCEngine.negotiate")) {
             negotiatePublisherMutex.withLock {
                 publisher?.negotiate?.invoke(getPublisherOfferConstraints())
             }
@@ -1671,6 +1766,12 @@ internal constructor(
         /** How often the reconnect job, giving up, retries the session lock held by another close(). */
         private val SELF_CLOSE_POLL_NANOS = TimeUnit.MILLISECONDS.toNanos(5)
 
+        /** The session scope's name in failure reports and logs. */
+        private const val SESSION_SCOPE_NAME = "RTCEngine"
+
+        /** The name under which failures of ending a failed session are reported and logged. */
+        private const val FAILURE_SCOPE_NAME = "RTCEngine.failure"
+
         private const val DATA_CHANNEL_LOW_THRESHOLD = 2 * 1024 * 1024 // 2 MB
 
         private val RELIABLE_RECEIVE_STATE_TTL_MS = 30.seconds
@@ -1687,7 +1788,7 @@ internal constructor(
 
     override fun onServerAnswer(sessionDescription: SessionDescription, offerId: Int) {
         LKLog.v { "received server answer: ${sessionDescription.type}, ${runBlocking { publisher?.signalingState() }}" }
-        coroutineScope.launch {
+        coroutineScope.launch(CoroutineName("RTCEngine.answer")) {
             when (val outcome = publisher?.setRemoteDescription(sessionDescription, offerId).nullSafe()) {
                 is Either.Left -> {
                     // do nothing.
@@ -1702,7 +1803,7 @@ internal constructor(
 
     override fun onServerOffer(sessionDescription: SessionDescription, offerId: Int) {
         LKLog.v { "received server offer: ${sessionDescription.type}, ${runBlocking { publisher?.signalingState() }}" }
-        coroutineScope.launch {
+        coroutineScope.launch(CoroutineName("RTCEngine.offer")) {
             run {
                 when (val outcome = subscriber?.setRemoteDescription(sessionDescription, offerId).nullSafe()) {
                     is Either.Right -> {
