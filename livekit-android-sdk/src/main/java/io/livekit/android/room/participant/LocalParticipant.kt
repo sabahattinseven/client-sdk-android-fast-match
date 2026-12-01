@@ -65,7 +65,6 @@ import io.livekit.android.util.LKLog
 import io.livekit.android.util.flow
 import io.livekit.android.util.rethrowIfCancellationSignal
 import io.livekit.android.webrtc.sortVideoCodecPreferences
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -134,7 +133,21 @@ internal constructor(
     var screenShareTrackCaptureDefaults: LocalVideoTrackOptions by defaultsManager::screenShareTrackCaptureDefaults
     var screenShareTrackPublishDefaults: VideoTrackPublishDefaults by defaultsManager::screenShareTrackPublishDefaults
 
+    /**
+     * Publications parked for the next reconnect or room switch to republish. Guarded by
+     * [republishLock].
+     */
     private var republishes: List<LocalTrackPublication>? = null
+
+    /** Guards [republishes] and [republishGeneration]. No other lock is taken while it is held. */
+    private val republishLock = Any()
+
+    /**
+     * Bumped whenever a cleanup releases or drops the parked publications, so that a republish
+     * still unwinding from before it cannot park them again. Guarded by [republishLock].
+     */
+    private var republishGeneration = 0
+
     private val localTrackPublications
         get() = trackPublications.values
             .mapNotNull { it as? LocalTrackPublication }
@@ -362,6 +375,16 @@ internal constructor(
     }
 
     /**
+     * Whether [track] belongs to a publication parked for the next reconnect or room switch, which
+     * republishes it as it is.
+     */
+    private fun isParkedForRepublish(track: Track): Boolean {
+        return synchronized(republishLock) {
+            republishes.orEmpty().any { it.track === track }
+        }
+    }
+
+    /**
      * Enabling and muting the camera or microphone block on the RTC thread and on the platform
      * recorder, for seconds in the worst case, and apps call this from the main thread. So it
      * runs on this participant's dispatcher instead of the caller's.
@@ -407,8 +430,10 @@ internal constructor(
                                 // Cancellation unwinds without assigning success, so ownership is
                                 // rechecked here before tearing the track down. Retained media
                                 // stays as it was: it is the app's to stop, and a skip landing in
-                                // the middle of a connect must not blank the self-view.
-                                if (!success && !isTrackPublished(track) && !retainLocalMediaOnCleanup) {
+                                // the middle of a connect must not blank the self-view. So does a
+                                // track the next reconnect or switch republishes as it is.
+                                val keepsRunning = retainLocalMediaOnCleanup || isParkedForRepublish(track)
+                                if (!success && !isTrackPublished(track) && !keepsRunning) {
                                     track.stopCapture()
                                     track.stop()
                                 }
@@ -425,9 +450,13 @@ internal constructor(
                                 success = publishAudioTrack(track) || isTrackPublished(track)
                             } finally {
                                 // Cancellation unwinds without assigning success, so ownership is
-                                // rechecked here before tearing the track down.
+                                // rechecked here before tearing the track down. A track the next
+                                // reconnect or switch republishes as it is stays enabled; its
+                                // republish starts the recorder again.
                                 if (!success && !isTrackPublished(track)) {
-                                    track.stop()
+                                    if (!isParkedForRepublish(track)) {
+                                        track.stop()
+                                    }
                                     track.stopPrewarm()
                                 }
                             }
@@ -778,61 +807,16 @@ internal constructor(
             return null
         }
 
-        // For fast publish, we can negotiate PC and request add track at the same time
-        var senderTransceiver: SenderTransceiverHandle? = null
-        var previousTrackTransceiver: RtpTransceiver? = null
-        suspend fun negotiate() {
-            currentCoroutineContext().ensureActive()
-            // The session closed since the checks above, while this publish was blocked.
-            if (this.engine.publisher == null) {
-                val exception = TrackException.PublishException("publisher is not configured yet!")
-                onPublishFailure(exception)
-                throw exception
-            }
-            // On the legacy path the server answers first, and the transport may have closed
-            // meanwhile, stopping the recorder this publish started.
-            if (recorderHold?.isCurrent == false) {
-                val exception = TrackException.PublishException(STALE_RECORDER_HOLD_MESSAGE)
-                onPublishFailure(exception)
-                throw exception
-            }
+        // libwebrtc refuses a sender, or its configuration, with an unchecked exception, for example
+        // for a track or a peer connection released underneath this publish. That is a failed
+        // publish like any other, not an exception for the app.
+        fun senderFailure(e: Exception): TrackException.PublishException {
+            val exception = TrackException.PublishException("Failed to add the sender", e)
+            onPublishFailure(exception)
+            return exception
+        }
 
-            val transInit = RtpTransceiverInit(
-                RtpTransceiver.RtpTransceiverDirection.SEND_ONLY,
-                listOf(this.sid.value),
-                encodings,
-            )
-            // Ownership must be recorded before cancellation can discard the RTC-thread result.
-            val createdTransceiver = withContext(NonCancellable) {
-                engine.createSenderTransceiver(track.rtcTrack, transInit).also {
-                    senderTransceiver = it
-                }
-            }
-            coroutineContext.ensureActive()
-            val transceiver = createdTransceiver?.transceiver
-
-            if (transceiver == null) {
-                val exception = TrackException.PublishException("null sender returned from peer connection")
-                onPublishFailure(exception)
-                throw exception
-            }
-
-            when (track) {
-                is LocalVideoTrack -> {
-                    previousTrackTransceiver = track.transceiver
-                    track.transceiver = transceiver
-                }
-
-                is LocalAudioTrack -> {
-                    previousTrackTransceiver = track.transceiver
-                    track.transceiver = transceiver
-                }
-
-                else -> {
-                    throw IllegalArgumentException("Trying to publish a non local track of type ${track.javaClass}")
-                }
-            }
-
+        fun configureSender(transceiver: RtpTransceiver) {
             track.statsGetter = engine.createStatsGetter(transceiver.sender)
 
             val finalOptions = options
@@ -863,6 +847,74 @@ internal constructor(
                 (track as LocalVideoTrack).codec = finalOptions.videoCodec
 
                 transceiver.applyDegradationPreference(finalOptions.degradationPreference, trackSource)
+            }
+        }
+
+        // For fast publish, we can negotiate PC and request add track at the same time
+        var senderTransceiver: SenderTransceiverHandle? = null
+        var previousTrackTransceiver: RtpTransceiver? = null
+        suspend fun negotiate() {
+            currentCoroutineContext().ensureActive()
+            // The session closed since the checks above, while this publish was blocked.
+            if (this.engine.publisher == null) {
+                val exception = TrackException.PublishException("publisher is not configured yet!")
+                onPublishFailure(exception)
+                throw exception
+            }
+            // On the legacy path the server answers first, and the transport may have closed
+            // meanwhile, stopping the recorder this publish started.
+            if (recorderHold?.isCurrent == false) {
+                val exception = TrackException.PublishException(STALE_RECORDER_HOLD_MESSAGE)
+                onPublishFailure(exception)
+                throw exception
+            }
+
+            val transInit = RtpTransceiverInit(
+                RtpTransceiver.RtpTransceiverDirection.SEND_ONLY,
+                listOf(this.sid.value),
+                encodings,
+            )
+            val createdTransceiver = try {
+                // Ownership must be recorded before cancellation can discard the RTC-thread result.
+                withContext(NonCancellable) {
+                    engine.createSenderTransceiver(track.rtcTrack, transInit).also {
+                        senderTransceiver = it
+                    }
+                }
+            } catch (e: Exception) {
+                e.rethrowIfCancellationSignal()
+                throw senderFailure(e)
+            }
+            coroutineContext.ensureActive()
+            val transceiver = createdTransceiver?.transceiver
+
+            if (transceiver == null) {
+                val exception = TrackException.PublishException("null sender returned from peer connection")
+                onPublishFailure(exception)
+                throw exception
+            }
+
+            when (track) {
+                is LocalVideoTrack -> {
+                    previousTrackTransceiver = track.transceiver
+                    track.transceiver = transceiver
+                }
+
+                is LocalAudioTrack -> {
+                    previousTrackTransceiver = track.transceiver
+                    track.transceiver = transceiver
+                }
+
+                else -> {
+                    throw IllegalArgumentException("Trying to publish a non local track of type ${track.javaClass}")
+                }
+            }
+
+            try {
+                configureSender(transceiver)
+            } catch (e: Exception) {
+                e.rethrowIfCancellationSignal()
+                throw senderFailure(e)
             }
 
             // PublisherTransportObserver.onRenegotiationNeeded() gets triggered automatically
@@ -1495,9 +1547,9 @@ internal constructor(
 
         // Merge with any tracks still parked from an earlier aborted attempt, so
         // repeated reconnects/switches never lose a publication.
-        val parked = republishes.orEmpty()
-        val parkedTracks = parked.mapNotNull { it.track }.toSet()
-        republishes = parked + pubs.filter { it.track !in parkedTracks }
+        synchronized(republishLock) {
+            parkLocked(pubs)
+        }
 
         for (publication in pubs) {
             // Otherwise leaked on every reconnect and switch: unpublishTrack no longer finds
@@ -1508,27 +1560,99 @@ internal constructor(
         }
     }
 
+    /**
+     * Republishes the parked publications, after a full reconnect or a room switch.
+     *
+     * Only a cancellation (or an [Error]) ends it early; a track that fails otherwise is reported
+     * and handled like a refused publish. Whatever it did not republish stays parked for the next
+     * attempt, unless a cleanup released the parked publications in the meantime.
+     */
     internal suspend fun republishTracks() {
-        val remaining = republishes?.toMutableList() ?: mutableListOf()
-        republishes = null
+        val generation: Int
+        val remaining: MutableList<LocalTrackPublication>
+        synchronized(republishLock) {
+            generation = republishGeneration
+            remaining = republishes.orEmpty().toMutableList()
+            republishes = null
+        }
 
         val failed = mutableListOf<LocalTrackPublication>()
         try {
             while (remaining.isNotEmpty()) {
+                // A cancelled reconnect or switch must not go on to the next track, which may
+                // start the microphone for a session that is closing.
+                currentCoroutineContext().ensureActive()
                 val publication = remaining.first()
-                if (!republishTrack(publication)) {
+                if (!republishTrackContained(publication)) {
                     failed.add(publication)
                 }
                 remaining.removeAt(0)
             }
-        } catch (e: CancellationException) {
+        } catch (e: Throwable) {
             // Re-park the unfinished remainder so the next attempt republishes it.
-            republishes = failed + remaining
+            parkForRepublish(failed + remaining, generation)
             throw e
         }
-        if (failed.isNotEmpty()) {
-            republishes = failed
+        parkForRepublish(failed, generation)
+    }
+
+    /**
+     * [republishTrack], with an unexpected failure handled like a refused publish: reported, and
+     * parked again with retained media, stopped otherwise.
+     *
+     * @return false when the track should be tried again by the next reconnect or switch.
+     */
+    private suspend fun republishTrackContained(pub: LocalTrackPublication): Boolean {
+        return try {
+            republishTrack(pub)
+        } catch (e: Exception) {
+            e.rethrowIfCancellationSignal()
+            LKLog.w(e) { "Republishing ${pub.sid} failed." }
+            val track = pub.track ?: return true
+            val failure = TrackException.PublishException("Republish failed", e)
+            eventBus.postEvent(ParticipantEvent.LocalTrackPublicationFailed(this, track, failure), scope)
+            if (retainLocalMediaOnCleanup) {
+                false
+            } else {
+                stopQuietly(track)
+                true
+            }
         }
+    }
+
+    /**
+     * Parks [pubs] for the next reconnect or switch, next to whatever was parked in the meantime.
+     * When a cleanup has released the parked publications since [generation], they are not parked:
+     * their tracks are released as that cleanup would have, unless media is retained.
+     */
+    private fun parkForRepublish(pubs: List<LocalTrackPublication>, generation: Int) {
+        if (pubs.isEmpty()) {
+            return
+        }
+        val parked = synchronized(republishLock) {
+            val current = generation == republishGeneration
+            if (current) {
+                parkLocked(pubs)
+            }
+            current
+        }
+        if (parked) {
+            return
+        }
+        LKLog.d { "Not parking ${pubs.size} publication(s): the local participant was cleaned up meanwhile." }
+        if (!retainLocalMediaOnCleanup) {
+            pubs.mapNotNull { it.track }.forEach { releaseTrack(it) }
+        }
+    }
+
+    /**
+     * Adds [pubs] to the parked publications, keeping the one already parked for a track. Called
+     * with [republishLock] held.
+     */
+    private fun parkLocked(pubs: List<LocalTrackPublication>) {
+        val parked = republishes.orEmpty()
+        val parkedTracks = parked.mapNotNull { it.track }.toSet()
+        republishes = parked + pubs.filter { it.track !in parkedTracks }
     }
 
     /**
@@ -1640,22 +1764,34 @@ internal constructor(
      * This happens when reconnection fails after prepareForFullReconnect() was called.
      */
     private fun disposeUnrepublishedTracks() {
-        val republishesToDispose = republishes?.toList() ?: emptyList()
+        val republishesToDispose = synchronized(republishLock) {
+            republishGeneration++
+            republishes.orEmpty().also { republishes = null }
+        }
         for (pub in republishesToDispose) {
             val track = pub.track ?: continue
-            try {
-                track.stop()
-            } catch (e: Exception) {
-                LKLog.d(e) { "Exception stopping republish track:" }
-            }
-
-            try {
-                track.dispose()
-            } catch (e: Exception) {
-                LKLog.d(e) { "Exception disposing republish track:" }
-            }
+            releaseTrack(track)
         }
-        republishes = null
+    }
+
+    private fun stopQuietly(track: Track) {
+        try {
+            track.stop()
+        } catch (e: Exception) {
+            LKLog.d(e) { "Exception stopping republish track:" }
+        }
+    }
+
+    /**
+     * Stops and disposes a track parked for a republish that will not happen.
+     */
+    private fun releaseTrack(track: Track) {
+        stopQuietly(track)
+        try {
+            track.dispose()
+        } catch (e: Exception) {
+            LKLog.d(e) { "Exception disposing republish track:" }
+        }
     }
 
     /**
@@ -1674,7 +1810,10 @@ internal constructor(
                 LKLog.d(e) { "Exception thrown when unpublishing local participant track $pub:" }
             }
         }
-        republishes = null
+        synchronized(republishLock) {
+            republishGeneration++
+            republishes = null
+        }
     }
 
     /**

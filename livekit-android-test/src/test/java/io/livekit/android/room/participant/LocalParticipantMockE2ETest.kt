@@ -76,6 +76,7 @@ import livekit.LivekitModels.DataPacket
 import livekit.LivekitRtc
 import livekit.LivekitRtc.SubscribedCodec
 import livekit.LivekitRtc.SubscribedQuality
+import livekit.org.webrtc.PeerConnection
 import livekit.org.webrtc.RtpParameters
 import livekit.org.webrtc.VideoCapturer
 import livekit.org.webrtc.VideoSource
@@ -83,6 +84,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -1200,6 +1202,80 @@ class LocalParticipantMockE2ETest : MockE2ETest() {
         } finally {
             engineLikeScope.cancel()
         }
+    }
+
+    /**
+     * Brings a full reconnect that is waiting for its rejoin to its end: the JoinResponse, both
+     * transports connected, and the republish of what was parked.
+     */
+    private fun TestScope.completeFullReconnectRejoin() {
+        reconnectWebsocket()
+        getPublisherPeerConnection().moveToIceConnectionState(PeerConnection.IceConnectionState.CONNECTED)
+        connectPeerConnection()
+        advanceUntilIdle()
+    }
+
+    /**
+     * An enable refused while a full reconnect rejoins must leave the parked microphone track
+     * running: the reconnect republishes that very track, and a stopped one would publish silence.
+     */
+    @Test
+    fun refusedMicrophoneEnableLeavesTheParkedTrackRunning() = runTest {
+        room.setReconnectionType(ReconnectType.FORCE_FULL_RECONNECT)
+        connect()
+        assertTrue(room.localParticipant.setMicrophoneEnabled(true))
+        val track = room.localParticipant.getOrCreateDefaultAudioTrack()
+        disconnectPeerConnection()
+        testScheduler.advanceTimeBy(1000)
+        assertNull(component.rtcEngine().publisher)
+
+        assertFalse(room.localParticipant.setMicrophoneEnabled(true))
+
+        completeFullReconnectRejoin()
+        assertSame(track, room.localParticipant.getTrackPublication(Track.Source.MICROPHONE)?.track)
+        assertTrue(track.enabled)
+    }
+
+    /**
+     * The same for the camera, which a refused enable would otherwise stop: the republished track
+     * would show nothing.
+     */
+    @Test
+    fun refusedCameraEnableLeavesTheParkedTrackRunning() = runTest {
+        MockCameraProvider.register()
+        Shadows.shadowOf(context as Application).grantPermissions(Manifest.permission.CAMERA)
+        room.setReconnectionType(ReconnectType.FORCE_FULL_RECONNECT)
+        connect()
+        assertTrue(room.localParticipant.setCameraEnabled(true))
+        val track = room.localParticipant.getOrCreateDefaultVideoTrack()
+        disconnectPeerConnection()
+        testScheduler.advanceTimeBy(1000)
+        assertNull(component.rtcEngine().publisher)
+
+        assertFalse(room.localParticipant.setCameraEnabled(true))
+
+        completeFullReconnectRejoin()
+        assertSame(track, room.localParticipant.getTrackPublication(Track.Source.CAMERA)?.track)
+        assertTrue(track.enabled)
+    }
+
+    /**
+     * libwebrtc refusing the sender (a track released underneath the publish, a publisher that
+     * cannot take it) fails the publish like any other failure, instead of throwing into the app.
+     */
+    @Test
+    fun publishWhoseSenderCannotBeAddedFails() = runTest {
+        connect()
+        getPublisherPeerConnection().addTransceiverError = IllegalStateException("PeerConnection has been disposed.")
+        val events = EventCollector(room.localParticipant.events, coroutineRule.scope)
+        val recorder = component.audioRecordPrewarmer()
+
+        assertFalse(room.localParticipant.publishVideoTrack(createLocalTrack()))
+        assertFalse(room.localParticipant.publishAudioTrack(room.localParticipant.createAudioTrack()))
+
+        assertFalse("the failed publish left the recorder running", recorder.isRecording)
+        val failures = events.stopCollecting().filterIsInstance<ParticipantEvent.LocalTrackPublicationFailed>()
+        assertEquals(2, failures.count { it.e.message == "Failed to add the sender" })
     }
 
     @Test

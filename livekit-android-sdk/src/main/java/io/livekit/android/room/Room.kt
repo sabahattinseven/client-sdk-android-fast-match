@@ -1851,9 +1851,8 @@ constructor(
      * @suppress
      */
     override fun onTrackPublished(publication: LocalTrackPublication, participant: LocalParticipant) {
-        if (e2eeManager != null) {
-            e2eeManager!!.addPublishedTrack(publication.track!!, publication, participant, this)
-        }
+        // Read once: a teardown on another thread may clear it meanwhile.
+        e2eeManager?.addPublishedTrack(publication.track!!, publication, participant, this)
         eventBus.postEvent(RoomEvent.TrackPublished(this, publication, participant), coroutineScope)
     }
 
@@ -1869,9 +1868,8 @@ constructor(
      * @suppress
      */
     override fun onTrackSubscribed(track: Track, publication: RemoteTrackPublication, participant: RemoteParticipant) {
-        if (e2eeManager != null) {
-            e2eeManager!!.addSubscribedTrack(track, publication, participant, this)
-        }
+        // Read once: a teardown on another thread may clear it meanwhile.
+        e2eeManager?.addSubscribedTrack(track, publication, participant, this)
         eventBus.postEvent(RoomEvent.TrackSubscribed(this, track, publication, participant), coroutineScope)
     }
 

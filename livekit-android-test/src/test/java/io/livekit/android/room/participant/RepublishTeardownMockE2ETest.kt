@@ -16,8 +16,17 @@
 
 package io.livekit.android.room.participant
 
+import io.livekit.android.room.DefaultsManager
+import io.livekit.android.room.track.LocalVideoTrack
+import io.livekit.android.room.track.LocalVideoTrackOptions
+import io.livekit.android.room.track.Track
+import io.livekit.android.room.track.VideoCaptureParameter
 import io.livekit.android.test.MockE2ETest
 import io.livekit.android.test.mock.MockAudioStreamTrack
+import io.livekit.android.test.mock.MockEglBase
+import io.livekit.android.test.mock.MockRTCThreadToken
+import io.livekit.android.test.mock.MockVideoCapturer
+import io.livekit.android.test.mock.MockVideoStreamTrack
 import io.livekit.android.test.mock.room.track.createMockLocalAudioTrack
 import io.livekit.android.test.util.awaitBounded
 import io.livekit.android.test.util.lockForTest
@@ -33,11 +42,14 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import livekit.LivekitRtc
+import livekit.org.webrtc.VideoSource
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.mockito.Mockito.mock
 import org.robolectric.RobolectricTestRunner
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicBoolean
@@ -240,5 +252,141 @@ class RepublishTeardownMockE2ETest : MockE2ETest() {
         assertFalse(published)
         val addTracks = queuedWhileClosing!! + wsFactory.ws.sentSignalRequests()
         assertTrue(addTracks.none { it.hasAddTrack() && it.addTrack.cid == cid })
+    }
+
+    private fun createLocalVideoTrack() = LocalVideoTrack(
+        capturer = MockVideoCapturer(),
+        source = mock(VideoSource::class.java),
+        name = "",
+        options = LocalVideoTrackOptions(
+            isScreencast = false,
+            deviceId = null,
+            position = null,
+            captureParams = VideoCaptureParameter(width = 1280, height = 720, maxFps = 30),
+        ),
+        rtcTrack = MockVideoStreamTrack(),
+        peerConnectionFactory = component.peerConnectionFactory(),
+        context = context,
+        eglBase = MockEglBase(),
+        defaultsManager = DefaultsManager(),
+        trackFactory = mock(LocalVideoTrack.Factory::class.java),
+        rtcThreadToken = MockRTCThreadToken(),
+    )
+
+    /**
+     * Runs a republish of what is parked in an engine-like scope. The room's teardown arrives while
+     * it starts the microphone: it cancels the republish, as close() cancels the reconnect job, and
+     * cleans up the local participant before the republish has unwound.
+     */
+    private suspend fun republishOutlivingTheTeardown() {
+        val recorder = component.audioRecordPrewarmer()
+        val republishJob = AtomicReference<Job>()
+        val cleanedUp = AtomicBoolean(false)
+        recorder.onPrewarm = {
+            recorder.onPrewarm = null
+            republishJob.get().cancel()
+            val teardown = thread(name = "teardown") { room.localParticipant.cleanup() }
+            teardown.join(5_000)
+            cleanedUp.set(!teardown.isAlive)
+        }
+        val scope = engineLikeScope()
+        try {
+            scope.launch {
+                republishJob.set(coroutineContext.job)
+                room.localParticipant.republishTracks()
+            }.join()
+        } finally {
+            scope.cancel()
+        }
+        assertTrue("The cleanup never ran during the republish.", cleanedUp.get())
+        assertEquals(emptyList<Throwable>(), uncaught.toList())
+    }
+
+    /**
+     * A republish still unwinding when the room's teardown has released the parked publications must
+     * not park them again: a stale publication would be republished into the next session in place
+     * of the current one. Retained media stays as it is.
+     */
+    @Test
+    fun lateReparkAfterCleanupIsDropped() = runTest {
+        room.keepLocalMediaOnDisconnect = true
+        connect()
+        val track = room.localParticipant.createAudioTrack()
+        assertTrue(room.localParticipant.publishAudioTrack(track))
+        room.localParticipant.prepareForFullReconnect()
+
+        republishOutlivingTheTeardown()
+
+        assertNull(room.localParticipant.parkedRepublishesForTest())
+        assertFalse((track.rtcTrack as MockAudioStreamTrack).disposed)
+        assertTrue(track.enabled)
+    }
+
+    /**
+     * Without retained media the teardown releases what is parked. A republish that unwinds after it
+     * releases the tracks it still held instead of parking them.
+     */
+    @Test
+    fun lateReparkAfterReleasingCleanupReleasesTheTrack() = runTest {
+        connect()
+        val track = room.localParticipant.createAudioTrack()
+        assertTrue(room.localParticipant.publishAudioTrack(track))
+        room.localParticipant.prepareForFullReconnect()
+
+        republishOutlivingTheTeardown()
+
+        assertNull(room.localParticipant.parkedRepublishesForTest())
+        assertTrue((track.rtcTrack as MockAudioStreamTrack).disposed)
+    }
+
+    /**
+     * A republish cancelled while it publishes its first track must not go on to the next one, a
+     * microphone whose recorder nothing would hold. Both stay parked for the next attempt.
+     */
+    @Test
+    fun cancelledRepublishDoesNotStartTheRecorderForTheNextTrack() = runTest {
+        room.keepLocalMediaOnDisconnect = true
+        connect()
+        val video = createLocalVideoTrack()
+        val videoCid = video.rtcTrack.id()
+        assertTrue(room.localParticipant.publishVideoTrack(video))
+        val audio = room.localParticipant.createAudioTrack()
+        val audioCid = audio.rtcTrack.id()
+        assertTrue(room.localParticipant.publishAudioTrack(audio))
+        room.localParticipant.prepareForFullReconnect()
+        val recorder = component.audioRecordPrewarmer()
+        val prewarmsBefore = recorder.prewarmCount
+        val requestsBefore = wsFactory.ws.sentSignalRequests().size
+        // The video's AddTrack stays unanswered.
+        wsFactory.registerSignalRequestHandler { request -> request.hasAddTrack() }
+        val outcome = AtomicReference<Throwable>()
+        val scope = engineLikeScope()
+        try {
+            val republish = scope.launch {
+                try {
+                    room.localParticipant.republishTracks()
+                } catch (e: CancellationException) {
+                    outcome.set(e)
+                    throw e
+                }
+            }
+            val sentDuringRepublish = { wsFactory.ws.sentSignalRequests().drop(requestsBefore) }
+            assertTrue(
+                "The video republish did not wait for its AddTrack.",
+                !republish.isCompleted && sentDuringRepublish().any { it.hasAddTrack() && it.addTrack.cid == videoCid },
+            )
+
+            republish.cancel()
+            republish.join()
+
+            assertEquals(emptyList<Throwable>(), uncaught.toList())
+            assertTrue("Expected a cancellation, got ${outcome.get()}", outcome.get() is CancellationException)
+            assertEquals(prewarmsBefore, recorder.prewarmCount)
+            assertEquals(listOf<Track>(video, audio), room.localParticipant.parkedRepublishesForTest()?.map { it.track })
+            val addTracks = component.rtcEngine().client.queuedRequestsForTest() + sentDuringRepublish()
+            assertTrue(addTracks.none { it.hasAddTrack() && it.addTrack.cid == audioCid })
+        } finally {
+            scope.cancel()
+        }
     }
 }

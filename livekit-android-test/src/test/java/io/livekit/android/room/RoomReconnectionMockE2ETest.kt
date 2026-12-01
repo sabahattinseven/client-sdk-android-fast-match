@@ -32,6 +32,7 @@ import io.livekit.android.test.mock.createMediaStreamId
 import io.livekit.android.test.mock.room.track.createMockLocalAudioTrack
 import io.livekit.android.test.util.parkedRepublishesForTest
 import io.livekit.android.test.util.queuedRequestsForTest
+import io.livekit.android.test.util.reconnectingJobForTest
 import io.livekit.android.test.util.toPBByteString
 import io.livekit.android.util.toOkioByteString
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -330,5 +331,125 @@ class RoomReconnectionMockE2ETest : MockE2ETest() {
 
         println(sentRequests)
         assertTrue(sentAddTrack)
+    }
+
+    private val publisherOfferHandler: SignalRequestHandler = { request ->
+        if (request.hasOffer()) {
+            val answer = with(LivekitRtc.SignalResponse.newBuilder()) {
+                answer = with(LivekitRtc.SessionDescription.newBuilder()) {
+                    sdp = "remote_answer"
+                    type = "answer"
+                    id = request.offer.id
+                    build()
+                }
+                build()
+            }
+            wsFactory.receiveMessage(answer)
+            true
+        } else {
+            false
+        }
+    }
+
+    private fun isQueuedMuteSent() = wsFactory.ws.sentSignalRequests().any { it.hasMute() && it.mute.sid == QUEUED_DURING_RESUME }
+
+    /**
+     * A resumed session whose SyncState cannot be built has a stale server view. The attempt counts
+     * as failed, and the next one rebuilds the session with a full reconnect.
+     */
+    @Test
+    fun syncStateFailureOnResumeFallsBackToFullReconnect() = runTest {
+        connect()
+        val engine = component.rtcEngine()
+        getSubscriberPeerConnection().localDescriptionError = IllegalStateException("PeerConnection has been disposed.")
+        disconnectPeerConnection()
+        testScheduler.advanceTimeBy(1000)
+        assertEquals(ConnectionState.RESUMING, engine.connectionState)
+
+        // The server resumes the session; building its SyncState fails.
+        reconnectWebsocket()
+        testScheduler.advanceTimeBy(1000)
+
+        val reconnectParam = wsFactory.request.url.queryParameter(SignalClient.CONNECT_QUERY_RECONNECT)?.toIntOrNull() ?: 0
+        assertEquals("the next attempt rejoins", 0, reconnectParam)
+        reconnectWebsocket()
+        connectPeerConnection()
+        advanceUntilIdle()
+
+        assertEquals(emptyList<Throwable>(), uncaughtRule.uncaught)
+        assertEquals(ConnectionState.CONNECTED, engine.connectionState)
+        assertEquals(Room.State.CONNECTED, room.state)
+    }
+
+    /**
+     * Replaying reliable data on a channel released underneath the resume fails that replay only:
+     * the items stay buffered, and the resume completes.
+     */
+    @Test
+    fun resendFailureOnResumeIsContained() = runTest {
+        room.setReconnectionType(ReconnectType.FORCE_SOFT_RECONNECT)
+        wsFactory.registerSignalRequestHandler(publisherOfferHandler)
+        connect()
+        // Sequence 2 is replayed: the server reports 1 as its last.
+        for (i in 1..2) {
+            assertTrue(room.localParticipant.publishData(ByteArray(i), reliability = DataPublishReliability.RELIABLE).isSuccess)
+        }
+        val reliable = getPublisherPeerConnection().dataChannels[RTCEngine.RELIABLE_DATA_CHANNEL_LABEL] as MockDataChannel
+        reliable.onSend = { throw IllegalStateException("DataChannel has been disposed.") }
+        disconnectPeerConnection()
+        testScheduler.advanceTimeBy(1000)
+        reconnectWebsocket()
+        // Queued until the resumed connection is up.
+        component.rtcEngine().client.sendMuteTrack(QUEUED_DURING_RESUME, true)
+
+        connectPeerConnection()
+        advanceUntilIdle()
+
+        assertEquals(emptyList<Throwable>(), uncaughtRule.uncaught)
+        assertEquals(ConnectionState.CONNECTED, component.rtcEngine().connectionState)
+        assertTrue("the resume never completed", isQueuedMuteSent())
+    }
+
+    /**
+     * A reconnect cancelled (by a close() or a switch) while it finishes leaves the session to its
+     * new owner: it neither starts the request queue nor runs the post-reconnect work.
+     */
+    @Test
+    fun reconnectCancelledAsItFinishesSkipsThePostReconnectWork() = runTest {
+        room.setReconnectionType(ReconnectType.FORCE_SOFT_RECONNECT)
+        wsFactory.registerSignalRequestHandler(publisherOfferHandler)
+        connect()
+        for (i in 1..2) {
+            assertTrue(room.localParticipant.publishData(ByteArray(i), reliability = DataPublishReliability.RELIABLE).isSuccess)
+        }
+        val engine = component.rtcEngine()
+        val room = room
+        var postReconnects = 0
+        engine.listener = object : RTCEngine.Listener by room {
+            override suspend fun onPostReconnect(isFullReconnect: Boolean) {
+                postReconnects++
+                room.onPostReconnect(isFullReconnect)
+            }
+        }
+        val reliable = getPublisherPeerConnection().dataChannels[RTCEngine.RELIABLE_DATA_CHANNEL_LABEL] as MockDataChannel
+        reliable.onSend = {
+            // The resume's replay, the last step before the attempt counts as reconnected.
+            reliable.onSend = null
+            checkNotNull(engine.reconnectingJobForTest()).cancel()
+        }
+        disconnectPeerConnection()
+        testScheduler.advanceTimeBy(1000)
+        reconnectWebsocket()
+        engine.client.sendMuteTrack(QUEUED_DURING_RESUME, true)
+
+        connectPeerConnection()
+        advanceUntilIdle()
+
+        assertEquals(0, postReconnects)
+        assertFalse(isQueuedMuteSent())
+    }
+
+    private companion object {
+        const val QUEUED_DURING_RESUME = "TR_queued_during_resume"
     }
 }

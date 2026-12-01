@@ -1067,7 +1067,9 @@ internal constructor(
                     }
 
                     LKLog.v { "ws reconnected, restarting ICE" }
-                    listener?.onSignalConnected(true)
+                    if (!resyncResumedSession()) {
+                        continue
+                    }
 
                     // trigger publisher reconnect
                     // only restart publisher if it's needed
@@ -1123,10 +1125,17 @@ internal constructor(
                             }
                         }
                     }
+                    // A close() or switch that began while this attempt finished owns the session:
+                    // neither the request queue nor the republish may start for it.
+                    ensureActive()
+                    if (isClosed) {
+                        LKLog.v { "RTCEngine closed, aborting reconnection" }
+                        break
+                    }
                     // Is connected, notify and return.
                     regionUrlProvider?.clearAttemptedRegions()
                     client.onPCConnected()
-                    listener?.onPostReconnect(isFullReconnect)
+                    completeReconnect(isFullReconnect)
                     return@launch
                 }
 
@@ -1177,6 +1186,38 @@ internal constructor(
         ensureActive()
         if (isClosed) {
             throw CancellationException("The session is closing.")
+        }
+    }
+
+    /**
+     * Brings the server up to date with a resumed session (the SyncState). A resume it cannot be
+     * brought up to date with leaves the server with a stale view of this client, so it counts as a
+     * failed attempt; the next one rebuilds the session with a full reconnect.
+     *
+     * @return false when the resumed session could not be synchronized.
+     */
+    private fun resyncResumedSession(): Boolean {
+        return try {
+            listener?.onSignalConnected(true)
+            true
+        } catch (e: Exception) {
+            e.rethrowIfCancellationSignal()
+            LKLog.w(e) { "Could not resynchronize the resumed session, retrying." }
+            false
+        }
+    }
+
+    /**
+     * The work that follows a successful reconnect, such as republishing. A failure there is logged
+     * and ends it: the connection is up, and whatever did not republish stays parked for the next
+     * reconnect or switch.
+     */
+    private suspend fun completeReconnect(isFullReconnect: Boolean) {
+        try {
+            listener?.onPostReconnect(isFullReconnect)
+        } catch (e: Exception) {
+            e.rethrowIfCancellationSignal()
+            LKLog.w(e) { "Post-reconnect work failed; keeping the connection." }
         }
     }
 
@@ -1304,6 +1345,12 @@ internal constructor(
         }
     }
 
+    /**
+     * Replays the reliable data the server did not receive before a resume.
+     *
+     * @return a failure when the replay could not complete, the engine closing included; the items
+     * that were not replayed stay buffered for the next resume.
+     */
     internal suspend fun resendReliableMessagesForResume(lastMessageSeq: Int): Result<Unit> {
         try {
             ensurePublisherConnected(LivekitModels.DataPacket.Kind.RELIABLE)
@@ -1317,10 +1364,20 @@ internal constructor(
         synchronized(reliableStateLock) {
             reliableMessageBuffer.popToSequence(lastMessageSeq)
             for (item in reliableMessageBuffer.getAll()) {
+                if (isClosed) {
+                    return Result.failure(RoomException.ConnectException("engine closed during reliable data replay"))
+                }
                 // Send a duplicate so the underlying buffer keeps position=0 and survives
                 // multiple resume attempts. DataChannel.send drains the buffer's position to
                 // its limit; without duplicate(), the second replay would send empty bytes.
-                if (!channel.send(DataChannel.Buffer(item.data.duplicate(), true))) {
+                val sent = try {
+                    channel.send(DataChannel.Buffer(item.data.duplicate(), true))
+                } catch (e: Exception) {
+                    e.rethrowIfCancellationSignal()
+                    // A teardown released the channel under the replay.
+                    return Result.failure(RoomException.ConnectException("reliable channel released during replay", e))
+                }
+                if (!sent) {
                     return Result.failure(
                         RoomException.ConnectException(
                             "failed to replay reliable data packet at sequence ${item.sequence}",
@@ -1914,15 +1971,15 @@ internal constructor(
             }
         }
 
-        val dataChannelInfos = LivekitModels.DataPacket.Kind.entries
-            .filterNot { it == LivekitModels.DataPacket.Kind.UNRECOGNIZED }
-            .mapNotNull { kind -> dataChannelForKind(kind) }
-            .map { dataChannel ->
-                LivekitRtc.DataChannelInfo.newBuilder()
-                    .setId(dataChannel.id())
-                    .setLabel(dataChannel.label())
-                    .build()
+        // On the RTC thread, where a teardown releases the channels: none can go away while read.
+        val dataChannelInfos = executeBlockingOnRTCThread(rtcThreadToken) {
+            if (isClosed) {
+                return@executeBlockingOnRTCThread emptyList()
             }
+            listOfNotNull(reliableDataChannelManager, lossyDataChannelManager)
+                .filterNot { it.disposed }
+                .mapNotNull { it.dataChannel.toDataChannelInfoOrNull() }
+        } ?: emptyList()
 
         val dataChannelReceiveStates = synchronized(reliableStateLock) {
             this.reliableReceivedState.map { (participantSid, sequence) ->
@@ -2090,6 +2147,22 @@ internal class SenderTransceiverHandle(
     internal val transceiver: RtpTransceiver,
     internal val signalSessionState: SignalSessionState,
 )
+
+/**
+ * The channel's id and label for a SyncState, or null when it was released underneath the caller
+ * by a path that bypasses its manager. Call on the RTC thread.
+ */
+private fun DataChannel.toDataChannelInfoOrNull(): LivekitRtc.DataChannelInfo? {
+    return try {
+        LivekitRtc.DataChannelInfo.newBuilder()
+            .setId(id())
+            .setLabel(label())
+            .build()
+    } catch (e: IllegalStateException) {
+        LKLog.d(e) { "Data channel released before the sync state was built, leaving it out." }
+        null
+    }
+}
 
 /**
  * @suppress

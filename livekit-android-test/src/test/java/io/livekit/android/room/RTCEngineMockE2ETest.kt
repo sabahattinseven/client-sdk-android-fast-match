@@ -688,6 +688,40 @@ class RTCEngineMockE2ETest : MockE2ETest() {
     }
 
     /**
+     * A data channel released underneath the replay, as a teardown does, fails the replay instead of
+     * throwing into the reconnect.
+     */
+    @Test
+    fun reliableReplayOnAReleasedChannelReturnsFailure() = runTest {
+        connect()
+        val pubDataChannel = getPublisherPeerConnection()
+            .dataChannels[RTCEngine.RELIABLE_DATA_CHANNEL_LABEL] as MockDataChannel
+        assertTrue(room.localParticipant.publishData("queued".toByteArray()).isSuccess)
+        // Released without a state change reaching its manager first.
+        pubDataChannel.unregisterObserver()
+        pubDataChannel.dispose()
+
+        val resendResult = rtcEngine.resendReliableMessagesForResume(0)
+
+        assertTrue(resendResult.isFailure)
+        assertTrue(resendResult.exceptionOrNull() is RoomException.ConnectException)
+    }
+
+    /**
+     * A data channel released underneath a resume's SyncState is left out of it.
+     */
+    @Test
+    fun syncStateLeavesOutADataChannelReleasedUnderneathIt() = runTest {
+        connect()
+        (getPublisherPeerConnection().dataChannels[RTCEngine.RELIABLE_DATA_CHANNEL_LABEL] as MockDataChannel).dispose()
+
+        rtcEngine.sendSyncState(LivekitRtc.UpdateSubscription.getDefaultInstance(), emptyList())
+
+        val syncState = wsFactory.ws.sentSignalRequests().last { it.hasSyncState() }.syncState
+        assertEquals(listOf(RTCEngine.LOSSY_DATA_CHANNEL_LABEL), syncState.dataChannelsList.map { it.label })
+    }
+
+    /**
      * Regression: an AddTrack timeout used to leave the cid in pendingTrackResolvers,
      * poisoning every subsequent publish of the same track with DuplicateTrackException
      * until the connection was torn down (or the server eventually responded.

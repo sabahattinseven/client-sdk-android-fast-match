@@ -17,12 +17,21 @@
 package io.livekit.android.room
 
 import io.livekit.android.events.DisconnectReason
+import io.livekit.android.events.ParticipantEvent
 import io.livekit.android.events.RoomEvent
 import io.livekit.android.room.network.ReconnectContext
 import io.livekit.android.room.network.ReconnectPolicy
 import io.livekit.android.room.track.LocalAudioTrack
+import io.livekit.android.room.track.LocalVideoTrack
+import io.livekit.android.room.track.LocalVideoTrackOptions
+import io.livekit.android.room.track.Track
+import io.livekit.android.room.track.VideoCaptureParameter
 import io.livekit.android.test.MockE2ETest
 import io.livekit.android.test.events.EventCollector
+import io.livekit.android.test.mock.MockEglBase
+import io.livekit.android.test.mock.MockRTCThreadToken
+import io.livekit.android.test.mock.MockVideoCapturer
+import io.livekit.android.test.mock.MockVideoStreamTrack
 import io.livekit.android.test.mock.TestData
 import io.livekit.android.test.mock.room.track.createMockLocalAudioTrack
 import io.livekit.android.test.util.awaitBounded
@@ -31,11 +40,17 @@ import io.livekit.android.test.util.parkedRepublishesForTest
 import io.livekit.android.test.util.reconnectingJobForTest
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import livekit.LivekitRtc
+import livekit.org.webrtc.MockPeerConnectionFactory
 import livekit.org.webrtc.PeerConnection
+import livekit.org.webrtc.VideoSource
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -44,6 +59,7 @@ import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.mockito.Mockito.mock
 import org.robolectric.RobolectricTestRunner
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -116,6 +132,52 @@ class ReconnectTeardownMockE2ETest : MockE2ETest() {
     }
 
     private fun List<RoomEvent>.disconnectReasons() = filterIsInstance<RoomEvent.Disconnected>().map { it.reason }
+
+    /**
+     * Runs a full reconnect to its end on this thread: the rejoin, both transports connected, and
+     * the republish of what was published.
+     */
+    private fun TestScope.completeFullReconnect() {
+        disconnectPeerConnection()
+        testScheduler.advanceTimeBy(1000)
+        reconnectWebsocket()
+        getPublisherPeerConnection().moveToIceConnectionState(PeerConnection.IceConnectionState.CONNECTED)
+        connectPeerConnection()
+        advanceUntilIdle()
+    }
+
+    private fun TestScope.completeSwitchHandshake() {
+        testScheduler.advanceTimeBy(1000)
+        wsFactory.listener.onOpen(wsFactory.ws, createOpenResponse(wsFactory.request))
+        simulateMessageFromServer(TestData.JOIN_B)
+        testScheduler.advanceTimeBy(1000)
+        simulateMessageFromServer(TestData.OFFER_B)
+        getSubscriberPeerConnection().moveToIceConnectionState(PeerConnection.IceConnectionState.CONNECTED)
+        advanceUntilIdle()
+    }
+
+    private fun createLocalVideoTrack() = LocalVideoTrack(
+        capturer = MockVideoCapturer(),
+        source = mock(VideoSource::class.java),
+        name = "",
+        options = LocalVideoTrackOptions(
+            isScreencast = false,
+            deviceId = null,
+            position = null,
+            captureParams = VideoCaptureParameter(width = 1280, height = 720, maxFps = 30),
+        ),
+        rtcTrack = MockVideoStreamTrack(),
+        peerConnectionFactory = component.peerConnectionFactory(),
+        context = context,
+        eglBase = MockEglBase(),
+        defaultsManager = DefaultsManager(),
+        trackFactory = mock(LocalVideoTrack.Factory::class.java),
+        rtcThreadToken = MockRTCThreadToken(),
+    )
+
+    private fun parkedTracks(): List<Track>? = room.localParticipant.parkedRepublishesForTest()?.map { checkNotNull(it.track) }
+
+    private fun publishedTracks(): Set<Track> = room.localParticipant.trackPublications.values.mapNotNull { it.track }.toSet()
 
     /**
      * close() waits for the reconnect job before it touches the transport, so a republish still
@@ -363,5 +425,147 @@ class ReconnectTeardownMockE2ETest : MockE2ETest() {
         assertFalse(closerThread.isAlive)
         assertTrue(engine.isClosed)
         assertFalse(engine.close())
+    }
+
+    /**
+     * libwebrtc refusing a republished sender (here every new publisher refuses it) must neither end
+     * the app nor lose the retained publication: the failure is reported, the publication stays
+     * parked, and the next reconnect republishes it.
+     */
+    @Test
+    fun republishFailureKeepsRetainedPublicationParked() = runTest {
+        room.keepLocalMediaOnDisconnect = true
+        room.setReconnectionType(ReconnectType.FORCE_FULL_RECONNECT)
+        connect()
+        val track = room.localParticipant.createAudioTrack()
+        assertTrue(room.localParticipant.publishAudioTrack(track))
+        val factory = component.peerConnectionFactory() as MockPeerConnectionFactory
+        factory.onPeerConnectionCreated = { it.addTransceiverError = IllegalStateException("PeerConnection has been disposed.") }
+        val events = EventCollector(room.localParticipant.events, coroutineRule.scope)
+
+        completeFullReconnect()
+
+        assertEquals(emptyList<Throwable>(), uncaughtRule.uncaught)
+        assertEquals(Room.State.CONNECTED, room.state)
+        assertEquals(listOf<Track>(track), parkedTracks())
+        assertTrue(room.localParticipant.audioTrackPublications.isEmpty())
+        val failures = events.stopCollecting().filterIsInstance<ParticipantEvent.LocalTrackPublicationFailed>()
+        assertTrue(failures.any { it.track === track })
+
+        factory.onPeerConnectionCreated = null
+        completeFullReconnect()
+
+        assertNull(parkedTracks())
+        assertEquals(setOf<Track>(track), publishedTracks())
+    }
+
+    /**
+     * Any other exception out of a republish (here the platform recorder failing to start) is
+     * contained the same way: reported, with the retained publication parked again.
+     */
+    @Test
+    fun unexpectedRepublishFailureIsReportedAndStaysParked() = runTest {
+        room.keepLocalMediaOnDisconnect = true
+        room.setReconnectionType(ReconnectType.FORCE_FULL_RECONNECT)
+        connect()
+        val track = room.localParticipant.createAudioTrack()
+        assertTrue(room.localParticipant.publishAudioTrack(track))
+        val recorder = component.audioRecordPrewarmer()
+        recorder.onPrewarm = {
+            recorder.onPrewarm = null
+            throw IllegalStateException("Recorder start failed")
+        }
+        val events = EventCollector(room.localParticipant.events, coroutineRule.scope)
+
+        completeFullReconnect()
+
+        assertEquals(emptyList<Throwable>(), uncaughtRule.uncaught)
+        assertEquals(listOf<Track>(track), parkedTracks())
+        val failure = events.stopCollecting().filterIsInstance<ParticipantEvent.LocalTrackPublicationFailed>().single()
+        assertSame(track, failure.track)
+        assertEquals("Republish failed", failure.e.message)
+        assertEquals("Recorder start failed", failure.e.cause?.message)
+    }
+
+    /**
+     * A room switch that begins while a reconnect republishes: the switch parks what the reconnect
+     * already republished, and the cancelled reconnect parks what it had not. The new room gets both.
+     */
+    @Test
+    fun switchDuringReconnectRepublishKeepsEveryPublication() = runTest {
+        room.keepLocalMediaOnDisconnect = true
+        room.setReconnectionType(ReconnectType.FORCE_FULL_RECONNECT)
+        connect()
+        val engine = component.rtcEngine()
+        val video = createLocalVideoTrack()
+        assertTrue(room.localParticipant.publishVideoTrack(video))
+        val audio = room.localParticipant.createAudioTrack()
+        assertTrue(room.localParticipant.publishAudioTrack(audio))
+        disconnectPeerConnection()
+        testScheduler.advanceTimeBy(1000)
+        reconnectWebsocket()
+        getPublisherPeerConnection().moveToIceConnectionState(PeerConnection.IceConnectionState.CONNECTED)
+
+        // The republish takes the video first, then waits in the microphone start.
+        val recorder = component.audioRecordPrewarmer()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        recorder.onPrewarm = {
+            recorder.onPrewarm = null
+            entered.countDown()
+            release.await(10, TimeUnit.SECONDS)
+        }
+        val runner = thread(name = "reconnect-runner") { simulateMessageFromServer(TestData.OFFER) }
+        val switching = try {
+            assertTrue("The republish never started the recorder.", entered.await(5, TimeUnit.SECONDS))
+            assertEquals(setOf<Track>(video), publishedTracks())
+            val switching = async(StandardTestDispatcher(testScheduler)) {
+                room.switchRoom("ws://www.example2.com", "token_b")
+            }
+            runCurrent()
+            // The switch parked the video and now waits for the reconnect job.
+            assertTrue(engine.isClosed)
+            switching
+        } finally {
+            release.countDown()
+        }
+        runner.join(5_000)
+        assertFalse(runner.isAlive)
+        assertEquals(setOf<Track>(video, audio), parkedTracks()?.toSet())
+
+        completeSwitchHandshake()
+
+        assertTrue(switching.await().isSuccess)
+        assertEquals(setOf<Track>(video, audio), publishedTracks())
+    }
+
+    /**
+     * Work after a successful reconnect that fails must not end the app: the connection is up and
+     * stays up, and the reconnect ends normally.
+     */
+    @Test
+    fun failingPostReconnectWorkKeepsTheConnection() = runTest {
+        room.setReconnectionType(ReconnectType.FORCE_FULL_RECONNECT)
+        connect()
+        val engine = component.rtcEngine()
+        val room = room
+        engine.listener = object : RTCEngine.Listener by room {
+            override suspend fun onPostReconnect(isFullReconnect: Boolean) {
+                throw IllegalStateException("Post-reconnect work failed")
+            }
+        }
+        disconnectPeerConnection()
+        testScheduler.advanceTimeBy(1000)
+        val job = checkNotNull(engine.reconnectingJobForTest())
+
+        reconnectWebsocket()
+        connectPeerConnection()
+        advanceUntilIdle()
+
+        assertEquals(emptyList<Throwable>(), uncaughtRule.uncaught)
+        assertTrue(job.isCompleted)
+        assertFalse(job.isCancelled)
+        assertEquals(ConnectionState.CONNECTED, engine.connectionState)
+        assertEquals(Room.State.CONNECTED, room.state)
     }
 }
