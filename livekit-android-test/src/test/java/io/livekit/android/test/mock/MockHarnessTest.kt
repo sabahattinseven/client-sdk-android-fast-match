@@ -205,6 +205,19 @@ class MockHarnessTest : BaseTest() {
     }
 
     @Test
+    fun refusedStatsRequestsThrowAndAreNotAnswered() {
+        val peerConnection = createPeerConnection()
+        val error = IllegalArgumentException("injected")
+        peerConnection.statsError = error
+        val delivered = mutableListOf<RTCStatsReport>()
+        val callback = RTCStatsCollectorCallback { delivered.add(it) }
+
+        assertSame(error, assertThrows(IllegalArgumentException::class.java) { peerConnection.getStats(callback) })
+        assertEquals(0, peerConnection.statsRequestCount)
+        assertEquals(emptyList<RTCStatsReport>(), delivered)
+    }
+
+    @Test
     fun disposeRunsItsHookFirstAndDisposesTheRemoteTracks() {
         val peerConnection = createPeerConnection()
         val remoteTrack = MockVideoStreamTrack(strictDisposal = true)

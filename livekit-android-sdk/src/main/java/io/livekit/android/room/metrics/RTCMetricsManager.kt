@@ -23,9 +23,7 @@ import io.livekit.android.room.track.Track
 import io.livekit.android.util.LKLog
 import io.livekit.android.util.rethrowIfCancellationSignal
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import livekit.LivekitMetrics.MetricLabel
@@ -34,86 +32,92 @@ import livekit.LivekitMetrics.MetricsBatch
 import livekit.LivekitMetrics.TimeSeriesMetric
 import livekit.LivekitModels.DataPacket
 import livekit.org.webrtc.RTCStats
+import livekit.org.webrtc.RTCStatsCollectorCallback
 import livekit.org.webrtc.RTCStatsReport
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 
+private const val METRICS_INTERVAL_MS = 1000L
+
 /**
  * Handles getting the WebRTC metrics and sending them through the data channels.
+ *
+ * Returns once both loops have ended: when [Room.enableMetrics] is turned off, or once [rtcEngine]
+ * is closed. See [runMetricsLoop].
  *
  * See [RTCMetric] for the related metrics we send.
  */
 internal suspend fun collectMetrics(room: Room, rtcEngine: RTCEngine) = coroutineScope {
-    launch { collectPublisherMetrics(room, rtcEngine) }
-    launch { collectSubscriberMetrics(room, rtcEngine) }
-}
-
-private suspend fun collectPublisherMetrics(room: Room, rtcEngine: RTCEngine) {
-    while (currentCoroutineContext().isActive) {
-        delay(1000)
-        val report = suspendCancellableCoroutine { cont ->
-            room.getPublisherRTCStats { cont.resume(it) }
+    launch {
+        runMetricsLoop(room, rtcEngine) { strings ->
+            val report = awaitStats { room.getPublisherRTCStats(it) }
+            report to findPublisherVideoStats(strings, room, report, room.localParticipant.identity)
         }
-
-        val strings = mutableListOf<String>()
-        val stats = findPublisherVideoStats(strings, room, report, room.localParticipant.identity)
-
-        val dataPacket = with(DataPacket.newBuilder()) {
-            metrics = with(MetricsBatch.newBuilder()) {
-                timestampMs = report.timestampUs.microToMilli()
-                addAllStrData(strings)
-                addAllTimeSeries(stats)
-                build()
-            }
-            kind = DataPacket.Kind.RELIABLE
-            build()
-        }
-
-        try {
-            val result = rtcEngine.sendData(dataPacket)
-            result.exceptionOrNull()?.let {
-                throw it
-            }
-        } catch (e: Exception) {
-            e.rethrowIfCancellationSignal()
-            LKLog.i(e) { "Error sending metrics: " }
+    }
+    launch {
+        runMetricsLoop(room, rtcEngine) { strings ->
+            val report = awaitStats { room.getSubscriberRTCStats(it) }
+            val identity = room.localParticipant.identity
+            report to (findSubscriberAudioStats(strings, report, identity) + findSubscriberVideoStats(strings, report, identity))
         }
     }
 }
 
-private suspend fun collectSubscriberMetrics(room: Room, rtcEngine: RTCEngine) {
-    while (currentCoroutineContext().isActive) {
-        delay(1000)
-        val report = suspendCancellableCoroutine { cont ->
-            room.getSubscriberRTCStats { cont.resume(it) }
+/**
+ * Sends one metrics batch per interval, with the series [collect] finds, until cancelled, until
+ * [Room.enableMetrics] is turned off, or until the engine closes. A batch without series is not
+ * sent. A failed iteration is logged and skipped: only cancellation leaves with an exception.
+ */
+private suspend fun runMetricsLoop(
+    room: Room,
+    rtcEngine: RTCEngine,
+    collect: suspend (strings: MutableList<String>) -> Pair<RTCStatsReport, List<TimeSeriesMetric>>,
+) {
+    while (true) {
+        delay(METRICS_INTERVAL_MS)
+        if (!room.enableMetrics || rtcEngine.isClosed) {
+            return
         }
-
-        val strings = mutableListOf<String>()
-        val stats = findSubscriberAudioStats(strings, report, room.localParticipant.identity) +
-            findSubscriberVideoStats(strings, report, room.localParticipant.identity)
-
-        val dataPacket = with(DataPacket.newBuilder()) {
-            metrics = with(MetricsBatch.newBuilder()) {
-                timestampMs = report.timestampUs.microToMilli()
-                addAllStrData(strings)
-                addAllTimeSeries(stats)
-                build()
-            }
-            kind = DataPacket.Kind.RELIABLE
-            build()
-        }
-
         try {
-            val result = rtcEngine.sendData(dataPacket)
-            result.exceptionOrNull()?.let {
-                throw it
+            val strings = mutableListOf<String>()
+            val (report, series) = collect(strings)
+            // The engine may have begun closing while the stats were collected; the data channel
+            // the batch would go out on is about to be released.
+            if (rtcEngine.isClosed) {
+                return
             }
+            if (series.isEmpty()) {
+                continue
+            }
+            rtcEngine.sendData(createMetricsPacket(report, strings, series))
+                .onFailure { e -> LKLog.i(e) { "Error sending metrics: " } }
         } catch (e: Exception) {
             e.rethrowIfCancellationSignal()
-            LKLog.i(e) { "Error sending metrics: " }
+            LKLog.i(e) { "Error collecting metrics: " }
         }
     }
 }
+
+/**
+ * Requests a stats report through [request] and suspends until it is delivered. Cancelling the
+ * wait does not cancel the native request: the transport's drainStats waits for that one.
+ */
+private suspend fun awaitStats(request: (RTCStatsCollectorCallback) -> Unit): RTCStatsReport =
+    suspendCancellableCoroutine { cont ->
+        request(RTCStatsCollectorCallback { report -> cont.resume(report) })
+    }
+
+private fun createMetricsPacket(report: RTCStatsReport, strings: List<String>, series: List<TimeSeriesMetric>): DataPacket =
+    with(DataPacket.newBuilder()) {
+        metrics = with(MetricsBatch.newBuilder()) {
+            timestampMs = report.timestampUs.microToMilli()
+            addAllStrData(strings)
+            addAllTimeSeries(series)
+            build()
+        }
+        kind = DataPacket.Kind.RELIABLE
+        build()
+    }
 
 private fun findPublisherVideoStats(strings: MutableList<String>, room: Room, report: RTCStatsReport, participantIdentity: Participant.Identity?): List<TimeSeriesMetric> {
     val mediaSources = report.statsMap

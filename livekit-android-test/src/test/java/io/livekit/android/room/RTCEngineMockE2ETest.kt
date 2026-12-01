@@ -68,6 +68,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 
 @ExperimentalCoroutinesApi
 @RunWith(RobolectricTestRunner::class)
@@ -105,6 +106,43 @@ class RTCEngineMockE2ETest : MockE2ETest() {
         assertTrue(delivered)
         assertEquals(false, disposedWhenDelivered)
         assertTrue(subscriber.isDisposed)
+    }
+
+    /**
+     * Once a teardown has started draining a transport's stats requests, a new request is not
+     * issued: the drain would not wait for it.
+     */
+    @Test
+    fun statsRequestedAfterTheDrainStartedAreNotIssued() = runTest {
+        connect()
+        val transport = checkNotNull(rtcEngine.publisher)
+        transport.drainStats(1.seconds)
+        val requests = getPublisherPeerConnection().statsRequestCount
+
+        var report: RTCStatsReport? = null
+        rtcEngine.getPublisherRTCStats { report = it }
+
+        assertEquals(0, report?.statsMap?.size)
+        assertEquals(requests, getPublisherPeerConnection().statsRequestCount)
+    }
+
+    /**
+     * A stats request libwebrtc refuses ends with an empty report, not an exception at the caller
+     * (the metrics loop, or the app), and is not counted: the next teardown does not wait for it.
+     */
+    @Test
+    fun refusedStatsRequestIsNeitherThrownNorWaitedFor() = runTest {
+        connect()
+        getPublisherPeerConnection().statsError = IllegalArgumentException("The sender is gone.")
+        var report: RTCStatsReport? = null
+
+        val outcome = runCatching { rtcEngine.getPublisherRTCStats { report = it } }
+
+        assertEquals(null, outcome.exceptionOrNull())
+        assertEquals(0, report?.statsMap?.size)
+        val drainStartedAt = testScheduler.currentTime
+        checkNotNull(rtcEngine.publisher).drainStats(1.seconds)
+        assertEquals("The drain waited for a request that was never issued.", drainStartedAt, testScheduler.currentTime)
     }
 
     /**

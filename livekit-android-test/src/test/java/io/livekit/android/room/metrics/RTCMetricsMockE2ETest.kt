@@ -29,6 +29,7 @@ import io.livekit.android.test.mock.MockEglBase
 import io.livekit.android.test.mock.MockRTCThreadToken
 import io.livekit.android.test.mock.MockVideoCapturer
 import io.livekit.android.test.mock.MockVideoStreamTrack
+import io.livekit.android.test.util.awaitBounded
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
@@ -46,6 +47,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.mockito.Mockito.mock
 import org.robolectric.RobolectricTestRunner
+import kotlin.concurrent.thread
 
 /**
  * The metrics loops read stats from both peer connections once a second and send what they find.
@@ -175,6 +177,183 @@ class RTCMetricsMockE2ETest : MockE2ETest() {
         room.enableMetrics = true
         room.setRoomOptions(RoomOptions())
         assertTrue(room.enableMetrics)
+    }
+
+    /**
+     * A batch without series carries nothing, yet takes a reliable sequence number and a slot in the
+     * resume buffer.
+     */
+    @Test
+    fun emptyMetricsBatchesAreNotSent() = runTest {
+        connect()
+        val reliable = reliableChannel().apply { clearSentBuffers() }
+
+        collectMetricsFor(seconds = 2)
+
+        assertEquals(emptyList<MetricsBatch>(), reliable.sentMetrics())
+    }
+
+    /**
+     * The loops end by themselves once the engine is closed, whichever path closed it.
+     */
+    @Test
+    fun metricsLoopEndsWhenTheEngineCloses() = runTest {
+        connect()
+        val engine = component.rtcEngine()
+        getSubscriberPeerConnection().statsReport = subscriberAudioReport(timestampUs = 1_000_000L)
+        val reliable = reliableChannel().apply { clearSentBuffers() }
+        room.enableMetrics = true
+        val metricsJob = launch { collectMetrics(room, engine) }
+        try {
+            assertTrue(engine.close())
+            testScheduler.advanceTimeBy(1_000)
+            testScheduler.runCurrent()
+
+            assertTrue("The loops kept running on a closed engine.", metricsJob.isCompleted)
+            assertFalse(metricsJob.isCancelled)
+        } finally {
+            metricsJob.cancel()
+        }
+        assertEquals(emptyList<MetricsBatch>(), reliable.sentMetrics())
+    }
+
+    /**
+     * Stats that arrive once the engine is closing are dropped: the data channel they would go out on
+     * is about to be released.
+     */
+    @Test
+    fun metricsCollectedWhileTheEngineClosesAreNotSent() = runTest {
+        connect()
+        val engine = component.rtcEngine()
+        val publisher = getPublisherPeerConnection()
+        val subscriber = getSubscriberPeerConnection()
+        subscriber.statsReport = subscriberAudioReport(timestampUs = 1_000_000L)
+        val reliable = reliableChannel().apply { clearSentBuffers() }
+        // Both loops wait for their stats; the close waits for the publisher's before it releases
+        // anything.
+        publisher.holdStats = true
+        subscriber.holdStats = true
+        room.enableMetrics = true
+        val metricsJob = launch { collectMetrics(room, engine) }
+        try {
+            testScheduler.advanceTimeBy(1_000)
+            testScheduler.runCurrent()
+            val closer = thread(name = "closer") { engine.close() }
+            awaitBounded { engine.isClosed }
+
+            // On a fresh thread the subscriber loop resumes inline, while the channel is still open.
+            thread(name = "subscriber-stats") { subscriber.deliverHeldStats() }.join(5_000)
+            thread(name = "publisher-stats") { publisher.deliverHeldStats() }.join(5_000)
+            closer.join(5_000)
+
+            assertFalse(closer.isAlive)
+            assertEquals(emptyList<MetricsBatch>(), reliable.sentMetrics())
+            assertTrue(metricsJob.isCompleted)
+        } finally {
+            metricsJob.cancel()
+            publisher.deliverHeldStats()
+            subscriber.deliverHeldStats()
+        }
+    }
+
+    @Test
+    fun turningMetricsOffStopsTheLoop() = runTest {
+        connect()
+        room.enableMetrics = true
+        val metricsJob = launch { collectMetrics(room, component.rtcEngine()) }
+        try {
+            room.enableMetrics = false
+            testScheduler.advanceTimeBy(1_000)
+            testScheduler.runCurrent()
+
+            assertTrue("The loops ignored enableMetrics = false.", metricsJob.isCompleted)
+        } finally {
+            metricsJob.cancel()
+        }
+    }
+
+    /**
+     * What [Room.enableMetrics] promises: turned off mid-session, the room's collection stops within
+     * a second.
+     */
+    @Test
+    fun turningMetricsOffStopsTheRoomsCollectionWithinASecond() = runTest {
+        room.enableMetrics = true
+        connect()
+        try {
+            assertTrue(room.isCollectingMetrics)
+
+            room.enableMetrics = false
+            testScheduler.advanceTimeBy(1_000)
+            testScheduler.runCurrent()
+
+            assertFalse(room.isCollectingMetrics)
+        } finally {
+            room.disconnect()
+        }
+    }
+
+    /**
+     * The room's own loop, started by connect(): one batch per second, and only the one with series.
+     */
+    @Test
+    fun enabledMetricsAreCollectedAfterConnect() = runTest {
+        room.setRoomOptions(RoomOptions(enableMetrics = true))
+        connect()
+        try {
+            getSubscriberPeerConnection().statsReport = subscriberAudioReport(timestampUs = 1_000_000L)
+            val reliable = reliableChannel().apply { clearSentBuffers() }
+
+            testScheduler.advanceTimeBy(1_000)
+            testScheduler.runCurrent()
+
+            assertEquals(1, reliable.sentMetrics().size)
+        } finally {
+            room.disconnect()
+        }
+    }
+
+    /**
+     * A full reconnect restarts the collection it stopped. One still running is kept: two would send
+     * every batch twice.
+     */
+    @Test
+    fun restartingMetricsLeavesOneCollector() = runTest {
+        room.enableMetrics = true
+        connect()
+        try {
+            getSubscriberPeerConnection().statsReport = subscriberAudioReport(timestampUs = 1_000_000L)
+            val reliable = reliableChannel().apply { clearSentBuffers() }
+
+            room.onPostReconnect(isFullReconnect = true)
+            testScheduler.advanceTimeBy(1_000)
+            testScheduler.runCurrent()
+
+            assertEquals(1, reliable.sentMetrics().size)
+        } finally {
+            room.disconnect()
+        }
+    }
+
+    /**
+     * Once the engine is closing, a reconnect still finishing must not start collecting again: the
+     * teardown has already stopped the collection, and nothing would stop it a second time.
+     */
+    @Test
+    fun metricsDoNotRestartOnAClosingEngine() = runTest {
+        room.enableMetrics = true
+        connect()
+        try {
+            assertTrue(room.isCollectingMetrics)
+
+            assertTrue(component.rtcEngine().close())
+            assertFalse("The engine closed under a running collection.", room.isCollectingMetrics)
+            room.onPostReconnect(isFullReconnect = true)
+
+            assertFalse(room.isCollectingMetrics)
+        } finally {
+            room.disconnect()
+        }
     }
 
     /**

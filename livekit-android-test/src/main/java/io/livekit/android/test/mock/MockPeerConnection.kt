@@ -265,6 +265,13 @@ class MockPeerConnection(
     val statsRequestCount: Int
         get() = statsRequests.get()
 
+    /**
+     * When set, [getStats] throws it instead of taking the request, like a native request that
+     * cannot be issued. Not counted in [statsRequestCount].
+     */
+    @Volatile
+    var statsError: Throwable? = null
+
     @Volatile
     var isDisposed = false
         private set
@@ -277,6 +284,7 @@ class MockPeerConnection(
     }
 
     override fun getStats(callback: RTCStatsCollectorCallback?) {
+        statsError?.let { throw it }
         statsRequests.incrementAndGet()
         if (holdStats && callback != null) {
             synchronized(heldStatsCallbacks) { heldStatsCallbacks.add(callback) }

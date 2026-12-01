@@ -334,6 +334,37 @@ class RoomReconnectionMockE2ETest : MockE2ETest() {
         assertTrue(sentAddTrack)
     }
 
+    /**
+     * A full reconnect tears the peer connections down and builds new ones: metrics stop before the
+     * old ones go, and start again once the room is reconnected.
+     */
+    @Test
+    fun metricsPauseAcrossAFullReconnect() = runTest {
+        room.setReconnectionType(ReconnectType.FORCE_FULL_RECONNECT)
+        room.enableMetrics = true
+        connect()
+        try {
+            assertTrue(room.isCollectingMetrics)
+            var collectingAtDispose: Boolean? = null
+            getSubscriberPeerConnection().onDispose = { collectingAtDispose = room.isCollectingMetrics }
+
+            disconnectPeerConnection()
+            // Wait so that the reconnect job properly starts first.
+            testScheduler.advanceTimeBy(1000)
+            reconnectWebsocket()
+            connectPeerConnection()
+            // Never advanceUntilIdle while metrics run: their loop never ends.
+            testScheduler.advanceTimeBy(2_000)
+            testScheduler.runCurrent()
+
+            assertEquals(false, collectingAtDispose)
+            assertEquals(Room.State.CONNECTED, room.state)
+            assertTrue(room.isCollectingMetrics)
+        } finally {
+            room.disconnect()
+        }
+    }
+
     private val publisherOfferHandler: SignalRequestHandler = { request ->
         if (request.hasOffer()) {
             val answer = with(LivekitRtc.SignalResponse.newBuilder()) {

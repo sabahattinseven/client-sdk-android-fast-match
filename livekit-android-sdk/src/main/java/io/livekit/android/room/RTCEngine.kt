@@ -765,6 +765,7 @@ internal constructor(
      * Before the transport goes down, it waits (bounded) for the session's coroutines, the
      * reconnect job included: a republish still running would otherwise carry on into the
      * teardown. The one exception is the reconnect job closing its own session when it gives up.
+     * Then the listener stops its own users of the transport, see [Listener.onTransportClosing].
      * A teardown step that fails is logged and the teardown goes on; an interrupt pending on the
      * calling thread is held back until the teardown is done.
      *
@@ -835,6 +836,9 @@ internal constructor(
                 teardownStep("wait for the session's coroutines") {
                     runBlocking { drainInFlightJobs(oldScope, excluding = self, alsoWaitFor = reconnectJob) }
                 }
+                // After the drain, so that what the session's coroutines started on their way out
+                // is stopped too.
+                teardownStep("stop the transport's users") { listener?.onTransportClosing() }
                 clearSessionFields()
                 teardownStep("release the transport") { closeResources(reason) }
                 teardownStep("publish DISCONNECTED") { connectionState = ConnectionState.DISCONNECTED }
@@ -1213,6 +1217,7 @@ internal constructor(
                     }
                     connectionState = ConnectionState.RECONNECTING
                     try {
+                        listener?.onTransportClosing()
                         ensureSessionOpen()
                         // Same reason as in close(): a server offer still applying its SDP
                         // must not have its peer connection disposed underneath it. The scope
@@ -1777,6 +1782,19 @@ internal constructor(
         fun onSubscriptionPermissionUpdate(subscriptionPermissionUpdate: LivekitRtc.SubscriptionPermissionUpdate)
         fun onSubscriptionError(subscriptionResponse: LivekitRtc.SubscriptionResponse)
         fun onSignalConnected(isResume: Boolean)
+
+        /**
+         * The session's transport (signal connection, peer connections, data channels) is about to
+         * be torn down, by [close] or by a full reconnect: stop your own users of it, such as stats
+         * polling, and wait for them if needed, bounded. Called on the tearing-down thread before
+         * anything is released: in [close] once the session's coroutines are drained, in a full
+         * reconnect before its drain.
+         *
+         * [close] calls it under the session lock, possibly under Room.stateLock on the same thread:
+         * implementations take no other SDK lock, never call into the engine and never wait for a
+         * teardown, and any wait they do is bounded.
+         */
+        fun onTransportClosing() {}
         fun onFullReconnecting()
         suspend fun onPostReconnect(isFullReconnect: Boolean)
         fun onLocalTrackUnpublished(trackUnpublished: LivekitRtc.TrackUnpublishedResponse)

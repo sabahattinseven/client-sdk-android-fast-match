@@ -26,6 +26,7 @@ import dagger.assisted.AssistedInject
 import io.livekit.android.coroutines.sdkCoroutineScope
 import io.livekit.android.dagger.InjectionNames
 import io.livekit.android.room.util.MediaConstraintKeys
+import io.livekit.android.room.util.StatsRequestGate
 import io.livekit.android.room.util.createOffer
 import io.livekit.android.room.util.findConstraint
 import io.livekit.android.room.util.setLocalDescription
@@ -49,9 +50,6 @@ import io.livekit.android.webrtc.peerconnection.launchBlockingOnRTCThread
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -131,10 +129,7 @@ constructor(
     private val latestOfferId = AtomicInteger(0)
 
     // Stats requests whose native callback has not fired yet, see drainStats.
-    private val statsInFlight = MutableStateFlow(0)
-
-    @Volatile
-    private var statsClosed = false
+    private val statsGate = StatsRequestGate()
 
     interface Listener {
         fun onOffer(sd: SessionDescription, offerId: Int)
@@ -401,6 +396,8 @@ constructor(
 
     suspend fun close() {
         launchRTCIfNotClosed {
+            // For the paths that close without draining the stats requests first.
+            statsGate.close()
             isClosed.set(true)
             peerConnection.dispose()
         }
@@ -438,37 +435,15 @@ constructor(
 
     /**
      * Requests stats through [request], tracking the request until its callback fires. Delivers
-     * an empty report instead once the transport is closing or closed.
+     * an empty report instead once the transport is closing or closed, or when the request cannot
+     * be issued.
      */
     suspend fun requestStats(
         callback: RTCStatsCollectorCallback,
         request: PeerConnection.(RTCStatsCollectorCallback) -> Unit,
     ) {
         val issued = launchRTCIfNotClosed {
-            if (statsClosed) {
-                return@launchRTCIfNotClosed false
-            }
-            statsInFlight.update { it + 1 }
-            val settled = AtomicBoolean(false)
-            fun settle() {
-                if (settled.compareAndSet(false, true)) {
-                    statsInFlight.update { it - 1 }
-                }
-            }
-            val tracked = RTCStatsCollectorCallback { report ->
-                // Before the app's callback, so slow app code cannot hold up a teardown.
-                settle()
-                callback.onStatsDelivered(report)
-            }
-            try {
-                peerConnection.request(tracked)
-            } catch (e: IllegalStateException) {
-                // The sender or receiver the stats were asked for is already gone.
-                LKLog.d(e) { "Stats request could not be issued." }
-                settle()
-                return@launchRTCIfNotClosed false
-            }
-            true
+            issueStatsRequest(callback, request)
         } ?: false
         if (!issued) {
             callback.onStatsDelivered(RTCStatsReport(0, emptyMap()))
@@ -476,16 +451,62 @@ constructor(
     }
 
     /**
+     * On the RTC thread: counts the request in [statsGate] and issues it.
+     *
+     * @return false when the request was not issued; it is then not counted either, so no drain
+     * waits for it.
+     */
+    private fun issueStatsRequest(
+        callback: RTCStatsCollectorCallback,
+        request: PeerConnection.(RTCStatsCollectorCallback) -> Unit,
+    ): Boolean {
+        if (!statsGate.tryAcquire()) {
+            return false
+        }
+        val settled = AtomicBoolean(false)
+        fun settle() {
+            if (settled.compareAndSet(false, true)) {
+                statsGate.release()
+            }
+        }
+        val tracked = RTCStatsCollectorCallback { report ->
+            // Before the app's callback, so slow app code cannot hold up a teardown.
+            settle()
+            callback.onStatsDelivered(report)
+        }
+        // Not a suspending call: a CancellationException out of it would be no caller's cancellation.
+        var requested = false
+        try {
+            peerConnection.request(tracked)
+            requested = true
+        } catch (e: IllegalStateException) {
+            // The sender or receiver the stats were asked for is already gone.
+            LKLog.d(e) { "Stats request could not be issued." }
+        } catch (e: Exception) {
+            LKLog.w(e) { "Stats request could not be issued." }
+        } finally {
+            // Whatever stopped the request, a drain must not wait for it.
+            if (!requested) {
+                settle()
+            }
+        }
+        return requested
+    }
+
+    /**
      * Refuses further stats requests and waits (bounded) for the ones in flight to deliver.
      * Must run before [close]: a native stats request completing against a disposed peer
      * connection crashes on libwebrtc's network thread. This covers the app's own polling as
      * well, which nothing else in the SDK can see or stop.
+     *
+     * A request is either counted before this refuses new ones, and waited for, or refused: the
+     * check and the count are one atomic step, see [StatsRequestGate].
      */
     suspend fun drainStats(timeout: Duration) {
-        statsClosed = true
+        statsGate.close()
         try {
             withDeadline(timeout) {
-                statsInFlight.first { it == 0 }
+                statsGate.awaitIdle()
             }
         } catch (e: TimeoutException) {
             LKLog.w(e) { "Timed out waiting for in-flight stats requests before teardown." }

@@ -90,6 +90,7 @@ import io.livekit.android.webrtc.peerconnection.RTC_EXECUTOR_THREADNAME_PREFIX
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
@@ -348,15 +349,19 @@ constructor(
     /**
      * Whether the room sends client quality metrics to the server. Once a second it reads stats
      * from both peer connections and sends what it finds (video freezes and pauses, audio
-     * concealment, jitter buffer, publisher quality limitation) as a reliable data packet.
-     * LiveKit Cloud uses them for analytics.
+     * concealment, jitter buffer, publisher quality limitation) as a reliable data packet, and
+     * nothing when it finds nothing. LiveKit Cloud uses them for analytics.
      *
      * The packets go over the reliable data channel, so they use its sequence numbers and resume
      * buffer. When the server makes the subscriber connection primary, sending one also brings up
      * the publisher connection, even if nothing is published.
      *
-     * Read when [connect] or [switchRoom] completes, so a change takes effect at the next
-     * [connect] or [switchRoom].
+     * Collection starts when [connect] or [switchRoom] completes, if this is true then. It stops
+     * before any connection is torn down: on [disconnect], when the server or the engine ends the
+     * session, and while [switchRoom] or a full reconnect replaces the connection; both start it
+     * again once reconnected. While collecting, the room reads this once a second: turning it off
+     * stops collection within a second, and turning it on takes effect at the next [connect],
+     * [switchRoom] or full reconnect.
      *
      * Defaults to true. Can also be set with [RoomOptions.enableMetrics]:
      * ```
@@ -919,26 +924,48 @@ constructor(
     @Volatile
     private var connectAttemptJob: SessionJob? = null
 
+    /**
+     * Guards [metricsJob]. A leaf: held only briefly, never across a join or a suspension, so that
+     * the engine's [onTransportClosing] may take it under any other lock.
+     */
+    private val metricsLock = Any()
+
+    /** Guarded by [metricsLock]. */
     private var metricsJob: Job? = null
 
+    /** Whether the room's metrics collection is running. */
+    @VisibleForTesting
+    internal val isCollectingMetrics: Boolean
+        get() = synchronized(metricsLock) { metricsJob?.isActive == true }
+
+    /**
+     * Starts metrics collection, unless [enableMetrics] is off, it is running already, or the engine
+     * is closing: a teardown that stopped the collection must not see it come back.
+     */
     private fun startMetricsCollection() {
         if (!enableMetrics) {
             return
         }
-        metricsJob = coroutineScope.launch {
-            collectMetrics(room = this@Room, rtcEngine = engine)
+        synchronized(metricsLock) {
+            if (metricsJob?.isActive == true || engine.isClosed) {
+                return
+            }
+            metricsJob = coroutineScope.launch(CoroutineName("Room.metrics")) {
+                collectMetrics(room = this@Room, rtcEngine = engine)
+            }
         }
     }
 
     /**
-     * Stops metrics collection and waits (bounded) for any in-flight native stats
-     * request to deliver its report. Must run before the peer connections are
-     * disposed — a native stats request completing against a disposed connection
-     * crashes on the webrtc network thread.
+     * Stops metrics collection and waits (bounded) for the collector to finish. Native stats
+     * requests still in flight are waited for by the transports' drainStats before they are
+     * disposed.
+     *
+     * Takes no Room lock, so it may run under [stateLock] or on an engine thread; concurrent callers
+     * all wait for the same collector.
      */
     private suspend fun stopMetricsCollection() {
-        val job = metricsJob ?: return
-        metricsJob = null
+        val job = synchronized(metricsLock) { metricsJob } ?: return
         job.cancel()
         try {
             withDeadline(1.seconds) {
@@ -946,6 +973,11 @@ constructor(
             }
         } catch (e: TimeoutException) {
             LKLog.w(e) { "Timed out waiting for metrics collection to stop." }
+        }
+        synchronized(metricsLock) {
+            if (metricsJob === job) {
+                metricsJob = null
+            }
         }
     }
 
@@ -2389,6 +2421,18 @@ constructor(
     /**
      * @suppress
      */
+    override fun onTransportClosing() {
+        // Metrics read stats from the peer connections and send on their data channel. The engine
+        // may call this with stateLock held on this thread: take metricsLock only.
+        if (synchronized(metricsLock) { metricsJob } == null) {
+            return
+        }
+        runBlocking { stopMetricsCollection() }
+    }
+
+    /**
+     * @suppress
+     */
     override fun onFullReconnecting() {
         // From a reconnect still unwinding after the teardown, which owns the local publications
         // and the participants now.
@@ -2406,6 +2450,9 @@ constructor(
      */
     override suspend fun onPostReconnect(isFullReconnect: Boolean) {
         if (isFullReconnect) {
+            // Stopped by onTransportClosing before the old transport went down. Restarted first, so
+            // that a republish that fails cannot leave metrics off for the rest of the session.
+            startMetricsCollection()
             localParticipant.republishTracks()
         } else {
             val remoteParticipants = remoteParticipants.values.toList()

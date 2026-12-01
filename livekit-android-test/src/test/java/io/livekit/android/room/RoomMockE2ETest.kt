@@ -21,6 +21,8 @@ import io.livekit.android.events.DisconnectReason
 import io.livekit.android.events.ParticipantEvent
 import io.livekit.android.events.RoomEvent
 import io.livekit.android.events.convert
+import io.livekit.android.room.network.ReconnectContext
+import io.livekit.android.room.network.ReconnectPolicy
 import io.livekit.android.room.participant.ConnectionQuality
 import io.livekit.android.room.participant.Participant
 import io.livekit.android.room.track.Track
@@ -50,6 +52,7 @@ import kotlinx.coroutines.test.runCurrent
 import livekit.LivekitRtc
 import org.junit.Assert
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -58,6 +61,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.mockito.Mockito
 import org.robolectric.RobolectricTestRunner
+import kotlin.concurrent.thread
+import kotlin.time.Duration
 
 @ExperimentalCoroutinesApi
 @RunWith(RobolectricTestRunner::class)
@@ -730,6 +735,48 @@ class RoomMockE2ETest : MockE2ETest() {
 
         assertTrue(participantEvents.stopCollecting().any { it is ParticipantEvent.MetadataChanged })
         assertTrue(roomEvents.stopCollecting().none { it is RoomEvent.ParticipantMetadataChanged })
+    }
+
+    /**
+     * The engine closes the session itself on a server Leave, before the room tears down: metrics,
+     * which read stats from the peer connections and send on their data channel, stop before the
+     * connections go.
+     */
+    @Test
+    fun metricsStopBeforeTheTransportGoesDownOnServerLeave() = runTest {
+        room.enableMetrics = true
+        connect()
+        assertTrue(room.isCollectingMetrics)
+        var collectingAtDispose: Boolean? = null
+        getSubscriberPeerConnection().onDispose = { collectingAtDispose = room.isCollectingMetrics }
+
+        simulateMessageFromServer(TestData.LEAVE)
+
+        assertEquals(false, collectingAtDispose)
+        assertEquals(Room.State.DISCONNECTED, room.state)
+    }
+
+    /**
+     * Same when a reconnect gives up: the engine closes the session before the room tears down.
+     */
+    @Test
+    fun metricsStopBeforeTheTransportGoesDownWhenReconnectGivesUp() = runTest {
+        room.enableMetrics = true
+        connect()
+        room.reconnectPolicy = object : ReconnectPolicy {
+            override fun getNextRetryDelay(context: ReconnectContext): Duration? = null
+        }
+        assertTrue(room.isCollectingMetrics)
+        var collectingAtDispose: Boolean? = null
+        getSubscriberPeerConnection().onDispose = { collectingAtDispose = room.isCollectingMetrics }
+
+        // The reconnect job runs on this thread and gives up at once.
+        val reconnecting = thread(name = "reconnect-runner") { disconnectPeerConnection() }
+        reconnecting.join(5_000)
+
+        assertFalse(reconnecting.isAlive)
+        assertEquals(false, collectingAtDispose)
+        assertEquals(Room.State.DISCONNECTED, room.state)
     }
 
     companion object {
