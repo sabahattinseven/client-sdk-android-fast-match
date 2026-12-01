@@ -28,6 +28,7 @@ import io.livekit.android.test.mock.MockDataChannel
 import io.livekit.android.test.mock.MockPeerConnection
 import io.livekit.android.test.mock.SignalRequestHandler
 import io.livekit.android.test.mock.TestData
+import io.livekit.android.test.util.awaitBounded
 import io.livekit.android.test.util.queuedRequestsForTest
 import io.livekit.android.test.util.toPBByteString
 import io.livekit.android.util.TimeoutException
@@ -59,6 +60,8 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
 @ExperimentalCoroutinesApi
@@ -97,6 +100,87 @@ class RTCEngineMockE2ETest : MockE2ETest() {
         assertTrue(delivered)
         assertEquals(false, disposedWhenDelivered)
         assertTrue(subscriber.isDisposed)
+    }
+
+    /**
+     * The transport keeps reporting while close() waits to dispose it. A transition back to
+     * connected must not reopen the session, nor bring the room back from DISCONNECTED.
+     */
+    @Test
+    fun iceTransitionDuringCloseDoesNotResurrectTheRoom() = runTest {
+        connect()
+        // No answer to the client's Leave: the room's own teardown closes the engine, after the
+        // room has gone DISCONNECTED.
+        wsFactory.registerSignalRequestHandler { request -> request.hasLeave() }
+        val subscriber = getSubscriberPeerConnection()
+        subscriber.holdStats = true
+        // Held: close() waits for it before the transport and its listeners go away.
+        rtcEngine.getSubscriberRTCStats { }
+
+        val disconnecting = thread(name = "disconnecting") { room.disconnect() }
+        try {
+            awaitBounded { rtcEngine.isClosed && room.state == Room.State.DISCONNECTED }
+            thread(name = "transport") {
+                subscriber.moveToIceConnectionState(PeerConnection.IceConnectionState.FAILED)
+                subscriber.moveToIceConnectionState(PeerConnection.IceConnectionState.CONNECTED)
+            }.join(5_000)
+        } finally {
+            subscriber.deliverHeldStats()
+        }
+        disconnecting.join(5_000)
+
+        assertFalse(disconnecting.isAlive)
+        assertEquals(Room.State.DISCONNECTED, room.state)
+        connect()
+        assertEquals(Room.State.CONNECTED, room.state)
+    }
+
+    /**
+     * An interrupt pending on the closing thread (an app worker cancelled with its task) must not
+     * leave the session half closed, and is handed back to the thread afterwards.
+     */
+    @Test
+    fun closeOnAnInterruptedThreadTearsDownAndKeepsTheInterrupt() = runTest {
+        connect()
+        val publisher = getPublisherPeerConnection()
+        val ws = wsFactory.ws
+        val outcome = AtomicReference<Result<Boolean>>()
+        val stillInterrupted = AtomicBoolean(false)
+
+        thread(name = "interrupted-closer") {
+            Thread.currentThread().interrupt()
+            outcome.set(runCatching { rtcEngine.close() })
+            stillInterrupted.set(Thread.currentThread().isInterrupted)
+        }.join(5_000)
+
+        assertEquals(true, outcome.get().getOrThrow())
+        assertTrue(publisher.isDisposed)
+        assertTrue(ws.isClosed)
+        assertEquals(ConnectionState.DISCONNECTED, rtcEngine.connectionState)
+        assertTrue(stillInterrupted.get())
+    }
+
+    /**
+     * A close() that fails to dispose the publisher still ends the session and closes the socket.
+     * It keeps the recorder running though: native code may still record for that publisher.
+     */
+    @Test
+    fun closeThatCannotReleaseThePublisherKeepsTheRecorderAndClosesTheSocket() = runTest {
+        connect()
+        val recorder = component.audioRecordPrewarmer()
+        val track = room.localParticipant.createAudioTrack()
+        assertTrue(room.localParticipant.publishAudioTrack(track))
+        assertTrue(recorder.isRecording)
+        val ws = wsFactory.ws
+        getPublisherPeerConnection().onDispose = { throw IllegalStateException("PeerConnection dispose failed") }
+
+        val closed = rtcEngine.close()
+
+        assertTrue(closed)
+        assertTrue(ws.isClosed)
+        assertEquals(ConnectionState.DISCONNECTED, rtcEngine.connectionState)
+        assertTrue(recorder.isRecording)
+        assertFalse(rtcEngine.close())
     }
 
     @Test

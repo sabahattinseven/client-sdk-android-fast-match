@@ -321,6 +321,36 @@ class SwitchRoomMockE2ETest : MockE2ETest() {
         assertEquals(Room.State.CONNECTED, room.state)
     }
 
+    /**
+     * A switch whose teardown cannot release the old room's transport fails, and the room
+     * disconnects, which retries the release. Going on would build the new session next to the old
+     * transport and leave the room switching for good.
+     */
+    @Test
+    fun switchThatCannotReleaseTheOldTransportFailsAndDisconnects() = runTest {
+        connect()
+        val oldPublisher = getPublisherPeerConnection()
+        val oldSubscriber = getSubscriberPeerConnection()
+        oldPublisher.onDispose = {
+            oldPublisher.onDispose = null
+            throw IllegalStateException("PeerConnection dispose failed")
+        }
+
+        val job = launchSwitch()
+        // The new room answers, as it would for a switch that went on.
+        wsFactory.listener.onOpen(wsFactory.ws, createOpenResponse(wsFactory.request))
+        simulateMessageFromServer(TestData.JOIN_B)
+        simulateMessageFromServer(TestData.OFFER_B)
+        advanceUntilIdle()
+        job.join()
+
+        assertTrue(switchResult!!.isFailure)
+        assertEquals(Room.State.DISCONNECTED, room.state)
+        assertTrue(oldSubscriber.isDisposed)
+        connect()
+        assertEquals(Room.State.CONNECTED, room.state)
+    }
+
     private fun createLocalVideoTrack(
         source: VideoSource = mock(VideoSource::class.java),
         capturer: VideoCapturer = mock(VideoCapturer::class.java),

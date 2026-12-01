@@ -1,0 +1,367 @@
+/*
+ * Copyright 2026 LiveKit, Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package io.livekit.android.room
+
+import io.livekit.android.events.DisconnectReason
+import io.livekit.android.events.RoomEvent
+import io.livekit.android.room.network.ReconnectContext
+import io.livekit.android.room.network.ReconnectPolicy
+import io.livekit.android.room.track.LocalAudioTrack
+import io.livekit.android.test.MockE2ETest
+import io.livekit.android.test.events.EventCollector
+import io.livekit.android.test.mock.TestData
+import io.livekit.android.test.mock.room.track.createMockLocalAudioTrack
+import io.livekit.android.test.util.awaitBounded
+import io.livekit.android.test.util.lockForTest
+import io.livekit.android.test.util.parkedRepublishesForTest
+import io.livekit.android.test.util.reconnectingJobForTest
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.TestScope
+import livekit.LivekitRtc
+import livekit.org.webrtc.PeerConnection
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
+import kotlin.time.Duration
+
+/**
+ * An engine close racing the reconnect job: an app disconnect or a server Leave while a reconnect
+ * republishes, gives up or tears its transport down. close() waits (bounded) for the job, except
+ * for the job's own give-up, and a job that a close cancelled never acts on the session again.
+ */
+@ExperimentalCoroutinesApi
+@RunWith(RobolectricTestRunner::class)
+class ReconnectTeardownMockE2ETest : MockE2ETest() {
+
+    /**
+     * A full reconnect whose republish is starting the microphone.
+     */
+    private class ParkedRepublish(
+        val job: Job,
+        val jobThread: Thread,
+        val runner: Thread,
+        val releasePrewarm: CountDownLatch,
+        val track: LocalAudioTrack,
+    )
+
+    /**
+     * Runs a full reconnect up to the republish of a retained microphone track, and parks it in the
+     * recorder start: the reconnect job then runs on [ParkedRepublish.runner], inside the recorder
+     * lock, until [ParkedRepublish.releasePrewarm] opens.
+     */
+    private suspend fun TestScope.parkFullReconnectInRecorderStart(): ParkedRepublish {
+        room.keepLocalMediaOnDisconnect = true
+        room.setReconnectionType(ReconnectType.FORCE_FULL_RECONNECT)
+        connect()
+        // The Dagger singletons, so that close() and the republish contend for the real lock.
+        val track = room.localParticipant.createAudioTrack()
+        assertTrue(room.localParticipant.publishAudioTrack(track))
+
+        disconnectPeerConnection()
+        testScheduler.advanceTimeBy(1000)
+        reconnectWebsocket()
+        // The rejoined job waits for both transports. Connect the publisher here, so that the
+        // subscriber connects last and resumes the job on the runner.
+        getPublisherPeerConnection().moveToIceConnectionState(PeerConnection.IceConnectionState.CONNECTED)
+
+        val recorder = component.audioRecordPrewarmer()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val jobThread = AtomicReference<Thread>()
+        recorder.onPrewarm = {
+            recorder.onPrewarm = null
+            jobThread.set(Thread.currentThread())
+            entered.countDown()
+            release.await(10, TimeUnit.SECONDS)
+        }
+        // The subscriber answers the server's offer and connects, which resumes the job here. Only
+        // the offer: by the time it returns, a close may have released the subscriber.
+        val runner = thread(name = "reconnect-runner") { simulateMessageFromServer(TestData.OFFER) }
+        assertTrue("The republish never started the recorder.", entered.await(5, TimeUnit.SECONDS))
+        assertSame(runner, jobThread.get())
+        val job = checkNotNull(component.rtcEngine().reconnectingJobForTest())
+        return ParkedRepublish(job, jobThread.get(), runner, release, track)
+    }
+
+    private fun policy(nextRetryDelay: (ReconnectContext) -> Duration?) = object : ReconnectPolicy {
+        override fun getNextRetryDelay(context: ReconnectContext): Duration? = nextRetryDelay(context)
+    }
+
+    private fun List<RoomEvent>.disconnectReasons() = filterIsInstance<RoomEvent.Disconnected>().map { it.reason }
+
+    /**
+     * close() waits for the reconnect job before it touches the transport, so a republish still
+     * running cannot carry on into the teardown. Once the job has unwound, close() finishes at once.
+     */
+    @Test
+    fun closeWaitsForTheReconnectJobBeforeTearingDown() = runTest {
+        val parked = parkFullReconnectInRecorderStart()
+        val engine = component.rtcEngine()
+        val publisher = getPublisherPeerConnection()
+        val closed = AtomicReference<Boolean>()
+        val closer = thread(name = "closer") { closed.set(engine.close()) }
+        try {
+            Thread.sleep(300)
+            assertNotNull("close() tore the transport down under the reconnect job", engine.publisher)
+        } finally {
+            parked.releasePrewarm.countDown()
+        }
+        closer.join(5_000)
+        parked.runner.join(5_000)
+
+        assertFalse(closer.isAlive)
+        assertFalse(parked.runner.isAlive)
+        assertEquals(true, closed.get())
+        assertTrue(parked.job.isCompleted)
+        // The unwinding republish left the doomed publisher alone.
+        assertEquals(0, publisher.removeTrackCount.get())
+        assertEquals(listOf(parked.track), room.localParticipant.parkedRepublishesForTest()?.map { it.track })
+    }
+
+    /**
+     * Crash B with the real reconnect job. close() gives up waiting for the job after its bound,
+     * disposes the transport and waits for the recorder lock, which the republish holds while it
+     * starts the microphone. Once the start returns, the republish ends as a cancellation and its
+     * publication stays parked.
+     */
+    @Test
+    fun closeDuringRepublishAcquireEndsAsCancellation() = runTest {
+        val parked = parkFullReconnectInRecorderStart()
+        val engine = component.rtcEngine()
+        val recorder = component.audioRecordPrewarmer()
+        val gateLock = component.audioRecorderGate().lockForTest()
+        val stopEntered = CountDownLatch(1)
+        val releaseStop = CountDownLatch(1)
+        val startedAt = System.nanoTime()
+        val closer = thread(name = "closer") { engine.close() }
+        try {
+            awaitBounded(timeoutMs = 3_000) { engine.publisher == null }
+            val waitedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)
+            assertTrue("close() tore the transport down after $waitedMs ms, without waiting for the reconnect job", waitedMs >= 900)
+            recorder.onStop = {
+                // close()'s stop, made under the recorder lock before it marks the engine
+                // disconnected. The republish's own stop runs on the job's thread.
+                if (Thread.currentThread() !== parked.jobThread) {
+                    recorder.onStop = null
+                    stopEntered.countDown()
+                    releaseStop.await(10, TimeUnit.SECONDS)
+                }
+            }
+        } finally {
+            parked.releasePrewarm.countDown()
+        }
+        try {
+            assertTrue("close() never stopped the recorder.", stopEntered.await(5, TimeUnit.SECONDS))
+            awaitBounded { gateLock.hasQueuedThread(parked.jobThread) || parked.job.isCompleted }
+        } finally {
+            releaseStop.countDown()
+        }
+        closer.join(5_000)
+        parked.runner.join(5_000)
+        awaitBounded { parked.job.isCompleted }
+
+        assertFalse(closer.isAlive)
+        assertFalse(parked.runner.isAlive)
+        assertEquals(emptyList<Throwable>(), uncaughtRule.uncaught)
+        assertTrue(parked.job.isCancelled)
+        assertEquals(listOf(parked.track), room.localParticipant.parkedRepublishesForTest()?.map { it.track })
+    }
+
+    /**
+     * The reconnect job gives up while a close() from elsewhere is waiting for it. The job must not
+     * wait for that close in turn: it leaves the outcome to it, so neither stalls.
+     */
+    @Test
+    fun reconnectGiveUpDuringExternalCloseDoesNotStall() = runTest {
+        connect()
+        val engine = component.rtcEngine()
+        val policyEntered = CountDownLatch(1)
+        val releasePolicy = CountDownLatch(1)
+        room.reconnectPolicy = policy { context ->
+            if (context.retryCount == 0) {
+                policyEntered.countDown()
+                releasePolicy.await(10, TimeUnit.SECONDS)
+            }
+            null
+        }
+        val collector = EventCollector(room.events, coroutineRule.scope)
+        // The reconnect job runs on this thread, inside reconnect(), and waits in the policy.
+        val reconnecting = thread(name = "reconnect-runner") { disconnectPeerConnection() }
+        val closed = AtomicReference<Boolean>()
+        val closeMs = AtomicLong(-1)
+        val closer = try {
+            assertTrue("The reconnect job never asked the policy.", policyEntered.await(5, TimeUnit.SECONDS))
+            thread(name = "closer") {
+                val startedAt = System.nanoTime()
+                closed.set(engine.close())
+                closeMs.set(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt))
+            }.also { Thread.sleep(100) }
+        } finally {
+            releasePolicy.countDown()
+        }
+        closer.join(5_000)
+        reconnecting.join(5_000)
+
+        assertFalse("close() stalled", closer.isAlive)
+        assertFalse("The reconnect job stalled", reconnecting.isAlive)
+        assertEquals(true, closed.get())
+        assertTrue("close() took ${closeMs.get()} ms", closeMs.get() in 0 until 700)
+        // The direct engine close reports nothing, and the job's own close found it closed.
+        assertEquals(emptyList<DisconnectReason>(), collector.stopCollecting().disconnectReasons())
+    }
+
+    /**
+     * A reconnect that gives up before it ever suspended closes its own session at once, instead of
+     * waiting for itself, and reports it exactly once.
+     */
+    @Test
+    fun reconnectGiveUpClosesOnceWithoutWaitingForItself() = runTest {
+        connect()
+        room.reconnectPolicy = policy { null }
+        val collector = EventCollector(room.events, coroutineRule.scope)
+        val elapsedMs = AtomicLong(-1)
+        // The job runs inline on this thread and gives up at its first attempt.
+        val reconnecting = thread(name = "reconnect-runner") {
+            val startedAt = System.nanoTime()
+            disconnectPeerConnection()
+            elapsedMs.set(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt))
+        }
+        reconnecting.join(5_000)
+
+        assertFalse(reconnecting.isAlive)
+        assertEquals(listOf(DisconnectReason.UNKNOWN_REASON), collector.stopCollecting().disconnectReasons())
+        assertEquals(Room.State.DISCONNECTED, room.state)
+        assertFalse(component.rtcEngine().close())
+        assertTrue("The give-up took ${elapsedMs.get()} ms", elapsedMs.get() in 0 until 500)
+    }
+
+    /**
+     * A reconnect job of an ended session that gives up late, after a new session started, must
+     * leave the new session alone.
+     */
+    @Test
+    fun leftoverReconnectJobCannotCloseANewSession() = runTest {
+        connect()
+        val engine = component.rtcEngine()
+        // Only the job's identity matters: a coroutine of the first session.
+        val leftover = engine.sessionScopeForTest().launch { awaitCancellation() }
+        room.disconnect()
+        assertTrue(leftover.isCancelled)
+        connect()
+        val collector = EventCollector(room.events, coroutineRule.scope)
+
+        engine.giveUpReconnecting(leftover)
+
+        assertEquals(emptyList<DisconnectReason>(), collector.stopCollecting().disconnectReasons())
+        assertEquals(Room.State.CONNECTED, room.state)
+        assertTrue(engine.isPublishable)
+    }
+
+    /**
+     * An app's reconnect policy that throws counts as giving up, instead of ending the app.
+     */
+    @Test
+    fun throwingReconnectPolicyGivesUp() = runTest {
+        connect()
+        room.reconnectPolicy = policy { throw IllegalStateException("Reconnect policy failed") }
+        val collector = EventCollector(room.events, coroutineRule.scope)
+
+        thread(name = "reconnect-runner") { disconnectPeerConnection() }.join(5_000)
+
+        assertEquals(listOf(DisconnectReason.UNKNOWN_REASON), collector.stopCollecting().disconnectReasons())
+        assertEquals(Room.State.DISCONNECTED, room.state)
+        assertEquals(emptyList<Throwable>(), uncaughtRule.uncaught)
+    }
+
+    /**
+     * A close() that begins while a full reconnect tears its old transport down cancels the job. The
+     * job must stop there: going on would park the publications for a republish and start a rejoin
+     * on whatever session is current by then.
+     */
+    @Test
+    fun fullReconnectCancelledDuringItsTeardownStopsThere() = runTest {
+        room.setReconnectionType(ReconnectType.FORCE_FULL_RECONNECT)
+        connect()
+        val engine = component.rtcEngine()
+        val track = createMockLocalAudioTrack()
+        assertTrue(room.localParticipant.publishAudioTrack(track))
+        val subscriber = getSubscriberPeerConnection()
+        val closer = AtomicReference<Thread>()
+        subscriber.onDispose = {
+            // On the reconnect job's thread, inside its teardown.
+            subscriber.onDispose = null
+            closer.set(thread(name = "closer") { engine.close() })
+            awaitBounded { engine.isClosed }
+        }
+
+        disconnectPeerConnection()
+        // Runs the job's first attempt, a full reconnect, on this thread.
+        testScheduler.advanceTimeBy(1000)
+        val closerThread = checkNotNull(closer.get()) { "The full reconnect never tore its transport down." }
+        closerThread.join(5_000)
+
+        assertFalse(closerThread.isAlive)
+        assertNull(room.localParticipant.parkedRepublishesForTest())
+        assertEquals(listOf(track), room.localParticipant.audioTrackPublications.map { it.second })
+    }
+
+    /**
+     * A close() that begins while a full reconnect handles its rejoin's JoinResponse: the rejoin
+     * must not reopen the session the close is taking down.
+     */
+    @Test
+    fun rejoinDuringACloseDoesNotReopenTheSession() = runTest {
+        room.setReconnectionType(ReconnectType.FORCE_FULL_RECONNECT)
+        connect()
+        val engine = component.rtcEngine()
+        val room = room
+        val closer = AtomicReference<Thread>()
+        engine.listener = object : RTCEngine.Listener by room {
+            override fun onJoinResponse(response: LivekitRtc.JoinResponse) {
+                room.onJoinResponse(response)
+                if (closer.get() == null) {
+                    closer.set(thread(name = "closer") { engine.close() })
+                    awaitBounded { engine.isClosed }
+                }
+            }
+        }
+
+        disconnectPeerConnection()
+        testScheduler.advanceTimeBy(1000)
+        reconnectWebsocket()
+        val closerThread = checkNotNull(closer.get()) { "The rejoin never got its JoinResponse." }
+        closerThread.join(5_000)
+
+        assertFalse(closerThread.isAlive)
+        assertTrue(engine.isClosed)
+        assertFalse(engine.close())
+    }
+}

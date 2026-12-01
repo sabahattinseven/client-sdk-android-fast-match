@@ -1457,6 +1457,12 @@ constructor(
      * @suppress
      */
     override fun onEngineConnected() {
+        // From a transport or a reconnect still unwinding after the teardown; no flow connects
+        // a disconnected room through here.
+        if (state == State.DISCONNECTED) {
+            LKLog.d { "Engine connected after the room disconnected, ignoring." }
+            return
+        }
         state = State.CONNECTED
         if (pendingSwitch) {
             pendingSwitch = false
@@ -1470,6 +1476,10 @@ constructor(
      * @suppress
      */
     override fun onEngineReconnected() {
+        if (state == State.DISCONNECTED) {
+            LKLog.d { "Engine reconnected after the room disconnected, ignoring." }
+            return
+        }
         state = State.CONNECTED
         eventBus.postEvent(RoomEvent.Reconnected(this), coroutineScope)
     }
@@ -1478,6 +1488,10 @@ constructor(
      * @suppress
      */
     override fun onEngineReconnecting() {
+        if (state == State.DISCONNECTED) {
+            LKLog.d { "Engine reconnecting after the room disconnected, ignoring." }
+            return
+        }
         state = State.RECONNECTING
         eventBus.postEvent(RoomEvent.Reconnecting(this), coroutineScope)
     }
@@ -1753,6 +1767,12 @@ constructor(
      * @suppress
      */
     override fun onFullReconnecting() {
+        // From a reconnect still unwinding after the teardown, which owns the local publications
+        // and the participants now.
+        if (state == State.DISCONNECTED) {
+            LKLog.d { "Full reconnect after the room disconnected, ignoring." }
+            return
+        }
         localParticipant.prepareForFullReconnect()
         remoteParticipants.keys.toMutableSet() // copy keys to avoid concurrent modifications.
             .forEach { identity -> handleParticipantDisconnect(identity) }

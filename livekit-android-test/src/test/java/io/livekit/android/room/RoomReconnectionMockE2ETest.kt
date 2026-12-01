@@ -16,10 +16,12 @@
 
 package io.livekit.android.room
 
+import io.livekit.android.events.RoomEvent
 import io.livekit.android.room.track.DataPublishReliability
 import io.livekit.android.room.track.RemoteTrackPublication
 import io.livekit.android.room.track.Track
 import io.livekit.android.test.MockE2ETest
+import io.livekit.android.test.events.EventCollector
 import io.livekit.android.test.mock.MockDataChannel
 import io.livekit.android.test.mock.MockMediaStream
 import io.livekit.android.test.mock.MockRtpReceiver
@@ -28,6 +30,7 @@ import io.livekit.android.test.mock.SignalRequestHandler
 import io.livekit.android.test.mock.TestData
 import io.livekit.android.test.mock.createMediaStreamId
 import io.livekit.android.test.mock.room.track.createMockLocalAudioTrack
+import io.livekit.android.test.util.parkedRepublishesForTest
 import io.livekit.android.test.util.queuedRequestsForTest
 import io.livekit.android.test.util.toPBByteString
 import io.livekit.android.util.toOkioByteString
@@ -40,6 +43,7 @@ import livekit.LivekitRtc
 import livekit.org.webrtc.PeerConnection
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -276,6 +280,26 @@ class RoomReconnectionMockE2ETest : MockE2ETest() {
 
         assertTrue(publish.await())
         assertTrue(wsFactory.ws.sentSignalRequests().any { it.hasAddTrack() && it.addTrack.cid == cid })
+    }
+
+    /**
+     * Engine callbacks that arrive after the room disconnected, from a transport or a reconnect
+     * job still unwinding, must not bring the room back or touch its local participant.
+     */
+    @Test
+    fun engineCallbacksAfterDisconnectChangeNothing() = runTest {
+        connect()
+        room.disconnect()
+        val collector = EventCollector(room.events, coroutineRule.scope)
+
+        room.onEngineConnected()
+        room.onEngineReconnecting()
+        room.onEngineReconnected()
+        room.onFullReconnecting()
+
+        assertEquals(Room.State.DISCONNECTED, room.state)
+        assertNull(room.localParticipant.parkedRepublishesForTest())
+        assertEquals(emptyList<RoomEvent>(), collector.stopCollecting())
     }
 
     @Test
