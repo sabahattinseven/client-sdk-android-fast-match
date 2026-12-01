@@ -188,11 +188,13 @@ class RTCEngineMockE2ETest : MockE2ETest() {
             assertTrue("close() never stopped the transport's users.", closing.await(5, TimeUnit.SECONDS))
             assertTrue(rtcEngine.isClosed)
             assertEquals(Room.State.DISCONNECTED, room.state)
-            thread(name = "transport") {
+            val transport = thread(name = "transport") {
                 subscriber.moveToIceConnectionState(PeerConnection.IceConnectionState.FAILED)
                 subscriber.moveToIceConnectionState(PeerConnection.IceConnectionState.CONNECTED)
-            }.join(5_000)
+            }
+            transport.join(5_000)
 
+            assertFalse("The transport's callbacks are stuck behind the close.", transport.isAlive)
             // Neither the closing engine nor the room took the transitions up.
             assertEquals(emptyList<String>(), reopenedBy.toList())
             assertEquals(Room.State.DISCONNECTED, room.state)

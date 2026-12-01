@@ -105,9 +105,9 @@ class ConnectRollbackMockE2ETest : MockE2ETest() {
 
     /**
      * A connect cancelled before its join response arrived leaves nothing behind: not the CONNECTING
-     * state that refused every later connect, nor the signal connection. Like every connect that does
-     * not complete, it reports JOIN_FAILURE: apps that own a failed connect in its catch ignore that
-     * reason while the connect is in flight.
+     * state that refused every later connect, nor the signal connection. Like every connect that fails,
+     * or whose caller is cancelled, it reports JOIN_FAILURE: apps that own a failed connect in its catch
+     * ignore that reason while the connect is in flight.
      */
     @Test
     fun cancelledConnectResetsTheRoom() = runTest {

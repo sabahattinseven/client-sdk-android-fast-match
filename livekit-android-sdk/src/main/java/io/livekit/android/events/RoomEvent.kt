@@ -95,8 +95,9 @@ sealed class RoomEvent(val room: Room) : Event() {
      * [reason] of a connection attempt that did not complete.
      *
      * When the session's peer connections could not be released, it is posted all the same, once the
-     * rest is released: the session has ended. An ERROR is logged then, and the room keeps its
-     * shared resources and the microphone recorder for good, see [Room.release].
+     * rest is released: the session has ended. An ERROR is logged then. The room keeps its shared
+     * resources and the microphone recorder, which those connections may still use, until a later
+     * [Room.connect] drops the connections; once [Room.release] has run, it keeps them for good.
      */
     class Disconnected(room: Room, val error: Exception?, val reason: DisconnectReason) : RoomEvent(room)
 

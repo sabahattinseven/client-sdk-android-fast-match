@@ -132,6 +132,26 @@ import javax.inject.Named
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
+/**
+ * A LiveKit room, created with [LiveKit.create]. Join it with [connect], and follow it through
+ * [state] and [events].
+ *
+ * ```
+ * val room = LiveKit.create(appContext, RoomOptions(enableMetrics = false))
+ * // Or, on an existing room:
+ * room.enableMetrics = false
+ *
+ * coroutineScope.launch {
+ *     room.events.collect { event ->
+ *         // An event of a session that has ended can arrive after the next connect has started.
+ *         if (event.sessionId == room.sessionId) {
+ *             // Handle the event.
+ *         }
+ *     }
+ * }
+ * room.connect(url, token)
+ * ```
+ */
 class Room
 @AssistedInject
 constructor(
@@ -614,7 +634,7 @@ constructor(
      *
      * The reason that [RoomEvent.Disconnected] carries:
      * - [DisconnectReason.JOIN_FAILURE] when the connection failed or the calling coroutine was
-     *   cancelled: a connect that does not complete reports JOIN_FAILURE.
+     *   cancelled: a connect that fails, or whose caller is cancelled, reports JOIN_FAILURE.
      * - [DisconnectReason.CLIENT_INITIATED] when [disconnect] or [release] was called meanwhile.
      * - The server's or the engine's reason when they ended the session.
      *

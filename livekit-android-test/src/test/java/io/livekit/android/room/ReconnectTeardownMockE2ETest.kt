@@ -71,6 +71,7 @@ import java.util.Collections
 import java.util.concurrent.AbstractExecutorService
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.LockSupport
@@ -506,9 +507,11 @@ class ReconnectTeardownMockE2ETest : MockE2ETest() {
 
     /**
      * A full reconnect held up after it released its peer connections outlives the close() that gives
-     * up waiting for it, and the app's next call starts meanwhile. The rest of its teardown (the
-     * recorder and the signal connection) must not act on that call: the close released the old
-     * session's itself.
+     * up waiting for it, and the app's next call joins meanwhile. The rest of its teardown must leave
+     * that call's signal connection open: the close released the old session's itself.
+     *
+     * Here the joined call's publisher would keep even an unchecked teardown off the recorder, so this
+     * test does not check the recorder; [lateFullReconnectTeardownLeavesAPrewarmedMicrophoneAlone] does.
      */
     @Test
     fun lateFullReconnectTeardownLeavesTheNextCallAlone() = runTest {
@@ -544,7 +547,47 @@ class ReconnectTeardownMockE2ETest : MockE2ETest() {
         assertTrue(job.isCompleted)
         assertFalse("The late teardown closed the next call's signal connection.", socket.isClosed)
         assertEquals(Room.State.CONNECTED, room.state)
-        assertTrue(component.audioRecordPrewarmer().isRecording)
+    }
+
+    /**
+     * [lateFullReconnectTeardownLeavesTheNextCallAlone], with a next call that has only prewarmed the
+     * microphone when the held-up teardown goes on. No peer connection exists then, so only the check
+     * that the job's session is still open keeps that teardown from stopping the recorder.
+     */
+    @Test
+    fun lateFullReconnectTeardownLeavesAPrewarmedMicrophoneAlone() = runTest {
+        room.setReconnectionType(ReconnectType.FORCE_FULL_RECONNECT)
+        connect()
+        val engine = component.rtcEngine()
+        val recorder = component.audioRecordPrewarmer()
+        val rtcExecutor = HookingRTCExecutor()
+        overrideExecutorAndDispatcher(rtcExecutor, coroutineRule.dispatcher)
+        val nextCall = AtomicReference<Thread>()
+        val prewarmed = AtomicBoolean(false)
+        val oldSubscriber = getSubscriberPeerConnection()
+        oldSubscriber.onDispose = {
+            // Inside the full reconnect's RTC block, on the reconnect job's thread.
+            oldSubscriber.onDispose = null
+            rtcExecutor.afterCurrentCall {
+                val driver = thread(name = "next-call") {
+                    room.disconnect()
+                    prewarmed.set(room.localParticipant.createAudioTrack().prewarm())
+                }
+                nextCall.set(driver)
+                driver.join(10_000)
+            }
+        }
+        disconnectPeerConnection()
+        val job = checkNotNull(engine.reconnectingJobForTest())
+
+        // Runs the job's first attempt, a full reconnect, on this thread.
+        testScheduler.advanceTimeBy(1000)
+
+        val driver = checkNotNull(nextCall.get()) { "The full reconnect never released its peer connections." }
+        assertFalse(driver.isAlive)
+        assertTrue("The next call could not prewarm the microphone.", prewarmed.get())
+        assertTrue(job.isCompleted)
+        assertTrue("The late teardown stopped the next call's microphone.", recorder.isRecording)
     }
 
     /**

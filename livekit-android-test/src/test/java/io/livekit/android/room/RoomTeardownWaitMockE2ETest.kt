@@ -551,31 +551,35 @@ class RoomTeardownWaitMockE2ETest : MockE2ETest() {
 
     /**
      * A transport callback (or the reconnect job) that read the state just before the teardown wrote
-     * DISCONNECTED writes CONNECTED (or RECONNECTING) just after it. The teardown still ends
-     * DISCONNECTED: otherwise the next connect() is refused, and an app that checks the state takes
-     * the Disconnected it gets for a stale one.
+     * DISCONNECTED writes CONNECTED (or RECONNECTING) after it, at the latest while the engine closes.
+     * The teardown still ends DISCONNECTED: otherwise the next connect() is refused, and an app that
+     * checks the state takes the Disconnected it gets for a stale one.
      *
      * White-box: such a callback checks the state and writes it a few instructions apart, with nothing
-     * that could hold it in between. So the test writes the state as that callback would, on the
-     * teardown's thread right after DISCONNECTED, before the engine is closed.
+     * that could hold it in between. So the test writes the state as that callback would, from inside
+     * the engine close, where the close stops the transport's users: only a restore after the close
+     * undoes that write.
      */
     @Test
     fun stateWrittenOverDuringTheTeardownEndsDisconnected() = runTest {
         connect()
         swallowServerLeave()
         val collector = EventCollector(room.events, coroutineRule.scope)
-        val wroteOver = AtomicBoolean(false)
-        val racingCallback = coroutineRule.scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            room::state.flow.first { it == Room.State.DISCONNECTED }
-            (room::state.flow as MutableStateFlow<Room.State>).value = Room.State.CONNECTED
-            wroteOver.set(true)
+        val room = room
+        val stateWrittenOver = AtomicReference<Room.State>()
+        component.rtcEngine().listener = object : RTCEngine.Listener by room {
+            override fun onTransportClosing() {
+                room.onTransportClosing()
+                if (stateWrittenOver.compareAndSet(null, room.state)) {
+                    (room::state.flow as MutableStateFlow<Room.State>).value = Room.State.CONNECTED
+                }
+            }
         }
         val teardown = thread(name = "teardown") { room.disconnect() }
         teardown.join(5_000)
-        racingCallback.cancel()
 
         assertFalse(teardown.isAlive)
-        assertTrue("The racing write never happened.", wroteOver.get())
+        assertEquals("The racing write did not write over DISCONNECTED.", Room.State.DISCONNECTED, stateWrittenOver.get())
         assertEquals(Room.State.DISCONNECTED, room.state)
         assertEquals(
             listOf(DisconnectReason.CLIENT_INITIATED),
