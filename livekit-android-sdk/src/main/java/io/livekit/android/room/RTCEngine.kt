@@ -322,9 +322,10 @@ internal constructor(
     private val negotiatePublisherMutex = Mutex()
 
     /**
-     * Serializes [close] against itself, and against the start of a session in [join] and
-     * [switchSession]. A lock rather than a monitor, so that the reconnect job, closing its own
-     * session, can back off from a close() that is waiting for it. Never `synchronized` on it.
+     * Serializes [close] against itself, against the start of a session in [join] and
+     * [switchSession], and against the last steps of a full reconnect's teardown. A lock rather than
+     * a monitor, so that the reconnect job, closing its own session or ending its teardown, can back
+     * off from a close() that is waiting for it. Never `synchronized` on it.
      */
     private val sessionLifecycleLock = ReentrantLock()
 
@@ -855,8 +856,9 @@ internal constructor(
     }
 
     /**
-     * Takes [sessionLifecycleLock]. [self], the reconnect job closing its own session, does not
-     * wait for a close() that holds it: that close may be waiting for [self], and owns the outcome.
+     * Takes [sessionLifecycleLock]. [self], the reconnect job closing its own session or ending its
+     * teardown, does not wait for a close() that holds it: that close may be waiting for [self], and
+     * owns the outcome.
      *
      * @return false when [self] backed off.
      */
@@ -957,14 +959,14 @@ internal constructor(
 
     /**
      * Runs one step of a session teardown, so that a step that fails cannot skip the ones after
-     * it. Not for suspending code: a CancellationException here can only come out of an inner
-     * runBlocking.
+     * it. A failure is reported, and logged without letting the app's logger fail the teardown. Not
+     * for suspending code: a CancellationException here can only come out of an inner runBlocking.
      */
     private inline fun teardownStep(what: String, block: () -> Unit) {
         try {
             block()
         } catch (e: Exception) {
-            LKLog.e(e) { "Failed to $what during a session teardown." }
+            reportContainedFailure(TEARDOWN_FAILURE_SITE, e) { "Failed to $what during a session teardown." }
         }
     }
 
@@ -991,11 +993,16 @@ internal constructor(
      * Releases the session's transport: the data channels and peer connections, then the recorder,
      * then the signal connection. The last two run even when the first part fails.
      *
+     * @param owner set by a full reconnect, which tears down the transport of a session that goes on.
+     * Its job may get here after a close() stopped waiting for it, and after the next session began:
+     * the recorder and the signal connection are then released only while [owner]'s session is still
+     * the open one. Otherwise whoever ended that session released them, and the ones there now belong
+     * to another session.
      * @throws Exception when the peer connections could not be released, after the last two steps.
      * The recorder is then kept running, since native code may still record for one of the
      * publisher's senders; the next teardown, at the latest the next join's, tries again.
      */
-    private fun closeResources(reason: String) {
+    private fun closeResources(reason: String, owner: ReconnectOwner? = null) {
         val failure = try {
             // Publisher offers run in the transport's own scope, outside drainInFlightJobs.
             // Must happen off the RTC thread, before the dispose below claims it.
@@ -1045,16 +1052,51 @@ internal constructor(
         } catch (e: Exception) {
             e
         }
-        if (publisher == null) {
-            teardownStep("release the recorder") { recorderGate.onTransportClosed() }
-        } else {
-            LKLog.e { "Peer connections were not released; keeping the recorder running." }
+        if (owner == null) {
+            releaseRecorderAndSignalClient(reason)
+        } else if (lockSessionLifecycle(owner.job)) {
+            // Under the lock, no close() or join can end or replace the session meanwhile. The job
+            // backs off from a close() that holds it: that close releases them itself.
+            try {
+                if (isOpenSession(owner.scope)) {
+                    releaseRecorderAndSignalClient(reason)
+                } else {
+                    LKLog.d { "The session ended during its full reconnect; leaving the recorder and signal client alone." }
+                }
+            } finally {
+                sessionLifecycleLock.unlock()
+            }
         }
-        teardownStep("close the signal client") { client.close(reason = reason) }
         // A join, switch or full reconnect must not go on to build its session next to the
         // transport that is still there.
         failure?.let { throw it }
     }
+
+    /**
+     * The last two steps of [closeResources]. Each one runs even when the other fails, also when the
+     * app's logger does.
+     */
+    private fun releaseRecorderAndSignalClient(reason: String) {
+        teardownStep("release the recorder") {
+            if (publisher == null) {
+                recorderGate.onTransportClosed()
+            } else {
+                LKLog.e { "Peer connections were not released; keeping the recorder running." }
+            }
+        }
+        teardownStep("close the signal client") { client.close(reason = reason) }
+    }
+
+    /**
+     * A full reconnect, as the owner of the session whose transport it tears down: the session's
+     * scope, taken when the reconnect job was launched, and the job.
+     */
+    private class ReconnectOwner(val scope: CloseableCoroutineScope, val job: Job)
+
+    /**
+     * Whether [scope] belongs to the open session: none was closed or begun since it was taken.
+     */
+    private fun isOpenSession(scope: CloseableCoroutineScope): Boolean = !isClosed && coroutineScope === scope
 
     /**
      * The channels the server opens on the subscriber have no manager to dispose them. Left
@@ -1217,7 +1259,11 @@ internal constructor(
                     }
                     connectionState = ConnectionState.RECONNECTING
                     try {
-                        listener?.onTransportClosing()
+                        // A close() that ended the session meanwhile stopped the transport's users,
+                        // and the ones running now may be the next session's.
+                        if (isOpenSession(sessionScope)) {
+                            listener?.onTransportClosing()
+                        }
                         ensureSessionOpen()
                         // Same reason as in close(): a server offer still applying its SDP
                         // must not have its peer connection disposed underneath it. The scope
@@ -1225,7 +1271,7 @@ internal constructor(
                         // other work is cancelled job by job instead.
                         drainInFlightJobs(sessionScope, excluding = coroutineContext.job, cancelFirst = true)
                         ensureSessionOpen()
-                        closeResources("Full Reconnecting")
+                        closeResources("Full Reconnecting", ReconnectOwner(sessionScope, coroutineContext.job))
                         // The teardown blocks without observing cancellation. A close() or switch
                         // that began meanwhile owns the session: a rejoin would act on whatever
                         // session is current by then.
@@ -1369,7 +1415,12 @@ internal constructor(
         selfClosingJob.set(self)
         try {
             val closed = closeSession("Failed reconnecting") ?: return
-            listener?.onEngineDisconnected(DisconnectReason.UNKNOWN_REASON, closed.ownerSessionId)
+            // The session is closed either way: a failed report must not fail the job.
+            try {
+                listener?.onEngineDisconnected(DisconnectReason.UNKNOWN_REASON, closed.ownerSessionId)
+            } catch (e: Exception) {
+                reportContainedFailure(GIVE_UP_FAILURE_SITE, e) { "Failed to report a reconnect that gave up." }
+            }
         } finally {
             selfClosingJob.remove()
         }
@@ -1392,6 +1443,9 @@ internal constructor(
      * brought up to date with leaves the server with a stale view of this client, so it counts as a
      * failed attempt; the next one rebuilds the session with a full reconnect.
      *
+     * The call does not suspend, so a CancellationException out of it is not the reconnect job's own
+     * cancellation, which the job's checks see: it is a failure like any other.
+     *
      * @return false when the resumed session could not be synchronized.
      */
     private fun resyncResumedSession(): Boolean {
@@ -1399,36 +1453,39 @@ internal constructor(
             listener?.onSignalConnected(true)
             true
         } catch (e: Exception) {
-            e.rethrowIfCancellationSignal()
-            LKLog.w(e) { "Could not resynchronize the resumed session, retrying." }
+            reportContainedFailure(RESUME_FAILURE_SITE, e) { "Could not resynchronize the resumed session, retrying." }
             false
         }
     }
 
     /**
-     * The work that follows a successful reconnect, such as republishing. A failure there is logged
+     * The work that follows a successful reconnect, such as republishing. A failure there is reported
      * and ends it: the connection is up, and whatever did not republish stays parked for the next
-     * reconnect or switch.
+     * reconnect or switch. A CancellationException while the reconnect job is not cancelled is such
+     * a failure too.
      */
     private suspend fun completeReconnect(isFullReconnect: Boolean) {
         try {
             listener?.onPostReconnect(isFullReconnect)
+        } catch (e: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            reportContainedFailure(POST_RECONNECT_FAILURE_SITE, e) { "Post-reconnect work was cancelled; keeping the connection." }
         } catch (e: Exception) {
-            e.rethrowIfCancellationSignal()
-            LKLog.w(e) { "Post-reconnect work failed; keeping the connection." }
+            reportContainedFailure(POST_RECONNECT_FAILURE_SITE, e) { "Post-reconnect work failed; keeping the connection." }
         }
     }
 
     /**
      * Asks the app's [policy] for the next retry delay. A policy that throws counts as giving up:
-     * the exception would otherwise end the reconnect job, and with it the app.
+     * the exception would otherwise end the reconnect job, and with it the app. The policy does not
+     * suspend, so a CancellationException out of it is not the job's own cancellation either, and
+     * counts as giving up too.
      */
     private fun nextRetryDelay(policy: ReconnectPolicy, context: ReconnectContext): Duration? {
         return try {
             policy.getNextRetryDelay(context)
         } catch (e: Exception) {
-            e.rethrowIfCancellationSignal()
-            LKLog.w(e) { "Reconnect policy failed, giving up reconnecting." }
+            reportContainedFailure(RECONNECT_POLICY_FAILURE_SITE, e) { "Reconnect policy failed, giving up reconnecting." }
             null
         }
     }
@@ -1788,7 +1845,7 @@ internal constructor(
          * be torn down, by [close] or by a full reconnect: stop your own users of it, such as stats
          * polling, and wait for them if needed, bounded. Called on the tearing-down thread before
          * anything is released: in [close] once the session's coroutines are drained, in a full
-         * reconnect before its drain.
+         * reconnect before its drain, unless its session has ended by then.
          *
          * [close] calls it under the session lock, possibly under Room.stateLock on the same thread:
          * implementations take no other SDK lock, never call into the engine and never wait for a
@@ -1841,6 +1898,21 @@ internal constructor(
 
         /** The name under which failures of ending a failed session are reported and logged. */
         private const val FAILURE_SCOPE_NAME = "RTCEngine.failure"
+
+        /** Where a failed step of a session teardown is reported. */
+        private const val TEARDOWN_FAILURE_SITE = "RTCEngine.teardown"
+
+        /** Where a failure of the app's [ReconnectPolicy] is reported. */
+        private const val RECONNECT_POLICY_FAILURE_SITE = "RTCEngine.reconnectPolicy"
+
+        /** Where a resumed session that could not be synchronized is reported. */
+        private const val RESUME_FAILURE_SITE = "RTCEngine.resume"
+
+        /** Where failed work after a successful reconnect is reported. */
+        private const val POST_RECONNECT_FAILURE_SITE = "RTCEngine.postReconnect"
+
+        /** Where a failed report of a reconnect that gave up is reported. */
+        private const val GIVE_UP_FAILURE_SITE = "RTCEngine.giveUp"
 
         private const val DATA_CHANNEL_LOW_THRESHOLD = 2 * 1024 * 1024 // 2 MB
 
@@ -2016,10 +2088,10 @@ internal constructor(
             }
 
             else -> {
+                val disconnectReason = leave.reason.convert()
                 // An engine that is already closed is being torn down or switched by someone
                 // else; a late Leave from the session it is leaving must not disconnect them.
                 val closed = closeSession("Normal Closure") ?: return
-                val disconnectReason = leave.reason.convert()
                 // The session is closed either way. A failed report must not reach whatever
                 // delivered the Leave: the signal collector, or OkHttp's reader thread.
                 try {

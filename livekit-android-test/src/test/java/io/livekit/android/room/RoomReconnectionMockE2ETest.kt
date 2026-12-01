@@ -36,6 +36,7 @@ import io.livekit.android.test.util.queuedRequestsForTest
 import io.livekit.android.test.util.reconnectingJobForTest
 import io.livekit.android.test.util.toPBByteString
 import io.livekit.android.util.toOkioByteString
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -418,11 +419,50 @@ class RoomReconnectionMockE2ETest : MockE2ETest() {
         connect()
         val engine = component.rtcEngine()
         getSubscriberPeerConnection().localDescriptionError = IllegalStateException("PeerConnection has been disposed.")
+        sdkFailures.expect("RTCEngine.resume")
         disconnectPeerConnection()
         testScheduler.advanceTimeBy(1000)
         assertEquals(ConnectionState.RESUMING, engine.connectionState)
 
         // The server resumes the session; building its SyncState fails.
+        reconnectWebsocket()
+        testScheduler.advanceTimeBy(1000)
+
+        val reconnectParam = wsFactory.request.url.queryParameter(SignalClient.CONNECT_QUERY_RECONNECT)?.toIntOrNull() ?: 0
+        assertEquals("the next attempt rejoins", 0, reconnectParam)
+        reconnectWebsocket()
+        connectPeerConnection()
+        advanceUntilIdle()
+
+        assertEquals(emptyList<Throwable>(), uncaughtRule.uncaught)
+        assertEquals(ConnectionState.CONNECTED, engine.connectionState)
+        assertEquals(Room.State.CONNECTED, room.state)
+    }
+
+    /**
+     * Synchronizing a resumed session does not suspend, so a CancellationException out of it is never
+     * the reconnect job's own cancellation: the attempt counts as failed, and the next one rebuilds the
+     * session with a full reconnect, instead of the job ending with the session left resuming.
+     */
+    @Test
+    fun cancellationOutOfResumeSyncFallsBackToFullReconnect() = runTest {
+        connect()
+        val engine = component.rtcEngine()
+        val room = room
+        engine.listener = object : RTCEngine.Listener by room {
+            override fun onSignalConnected(isResume: Boolean) {
+                if (isResume) {
+                    throw CancellationException("Building the SyncState was cancelled")
+                }
+                room.onSignalConnected(isResume)
+            }
+        }
+        sdkFailures.expect("RTCEngine.resume")
+        disconnectPeerConnection()
+        testScheduler.advanceTimeBy(1000)
+        assertEquals(ConnectionState.RESUMING, engine.connectionState)
+
+        // The server resumes the session; synchronizing it fails.
         reconnectWebsocket()
         testScheduler.advanceTimeBy(1000)
 

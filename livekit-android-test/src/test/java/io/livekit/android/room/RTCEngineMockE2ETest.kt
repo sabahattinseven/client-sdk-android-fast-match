@@ -34,6 +34,8 @@ import io.livekit.android.test.mock.TestData
 import io.livekit.android.test.util.awaitBounded
 import io.livekit.android.test.util.queuedRequestsForTest
 import io.livekit.android.test.util.toPBByteString
+import io.livekit.android.util.LKLog
+import io.livekit.android.util.LoggingLevel
 import io.livekit.android.util.TimeoutException
 import io.livekit.android.util.flow
 import io.livekit.android.util.toOkioByteString
@@ -216,6 +218,7 @@ class RTCEngineMockE2ETest : MockE2ETest() {
         assertTrue(recorder.isRecording)
         val ws = wsFactory.ws
         getPublisherPeerConnection().onDispose = { throw IllegalStateException("PeerConnection dispose failed") }
+        sdkFailures.expect("RTCEngine.teardown")
 
         val closed = rtcEngine.close()
 
@@ -224,6 +227,61 @@ class RTCEngineMockE2ETest : MockE2ETest() {
         assertEquals(ConnectionState.DISCONNECTED, rtcEngine.connectionState)
         assertTrue(recorder.isRecording)
         assertFalse(rtcEngine.close())
+    }
+
+    /**
+     * A teardown step that fails while the app's logger fails on errors too: the close still runs the
+     * steps after it, and the server's Leave still ends the room.
+     */
+    @Test
+    fun failedTeardownStepWithAFailingLoggerStillEndsTheSession() = runTest {
+        connect()
+        val ws = wsFactory.ws
+        val publisher = getPublisherPeerConnection()
+        publisher.onDispose = {
+            publisher.onDispose = null
+            throw IllegalStateException("PeerConnection dispose failed")
+        }
+        val collector = EventCollector(room.events, coroutineRule.scope)
+        // The failed release, and the logger failing on the error that keeps the recorder running.
+        sdkFailures.expect("RTCEngine.teardown", count = 2)
+
+        withLoggerFailingOnErrors {
+            simulateMessageFromServer(
+                with(LivekitRtc.SignalResponse.newBuilder()) {
+                    leave = with(LivekitRtc.LeaveRequest.newBuilder()) {
+                        action = LivekitRtc.LeaveRequest.Action.DISCONNECT
+                        reason = LivekitModels.DisconnectReason.SERVER_SHUTDOWN
+                        build()
+                    }
+                    build()
+                },
+            )
+        }
+
+        assertTrue(rtcEngine.isClosed)
+        assertTrue("The signal connection was left open.", ws.isClosed)
+        assertEquals(ConnectionState.DISCONNECTED, rtcEngine.connectionState)
+        assertEquals(Room.State.DISCONNECTED, room.state)
+        val reasons = collector.stopCollecting().filterIsInstance<RoomEvent.Disconnected>().map { it.reason }
+        assertEquals(listOf(DisconnectReason.SERVER_SHUTDOWN), reasons)
+    }
+
+    private fun withLoggerFailingOnErrors(block: () -> Unit) {
+        val previousLogger = LKLog.logger
+        val previousLevel = LKLog.loggingLevel
+        LKLog.logger = object : LKLog.Logger {
+            override fun log(priority: LoggingLevel, t: Throwable?, message: String) {
+                throw IllegalStateException("The app's logger failed.")
+            }
+        }
+        LKLog.loggingLevel = LoggingLevel.ERROR
+        try {
+            block()
+        } finally {
+            LKLog.logger = previousLogger
+            LKLog.loggingLevel = previousLevel
+        }
     }
 
     @Test

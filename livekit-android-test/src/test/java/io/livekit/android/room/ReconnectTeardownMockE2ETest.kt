@@ -32,17 +32,23 @@ import io.livekit.android.test.mock.MockEglBase
 import io.livekit.android.test.mock.MockRTCThreadToken
 import io.livekit.android.test.mock.MockVideoCapturer
 import io.livekit.android.test.mock.MockVideoStreamTrack
+import io.livekit.android.test.mock.MockWebSocket
 import io.livekit.android.test.mock.TestData
 import io.livekit.android.test.mock.room.track.createMockLocalAudioTrack
 import io.livekit.android.test.util.awaitBounded
 import io.livekit.android.test.util.lockForTest
 import io.livekit.android.test.util.parkedRepublishesForTest
 import io.livekit.android.test.util.reconnectingJobForTest
+import io.livekit.android.webrtc.peerconnection.overrideExecutorAndDispatcher
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -61,6 +67,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.mockito.Mockito.mock
 import org.robolectric.RobolectricTestRunner
+import java.util.Collections
+import java.util.concurrent.AbstractExecutorService
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -354,6 +362,7 @@ class ReconnectTeardownMockE2ETest : MockE2ETest() {
     fun throwingReconnectPolicyGivesUp() = runTest {
         connect()
         room.reconnectPolicy = policy { throw IllegalStateException("Reconnect policy failed") }
+        sdkFailures.expect("RTCEngine.reconnectPolicy")
         val collector = EventCollector(room.events, coroutineRule.scope)
 
         thread(name = "reconnect-runner") { disconnectPeerConnection() }.join(5_000)
@@ -361,6 +370,48 @@ class ReconnectTeardownMockE2ETest : MockE2ETest() {
         assertEquals(listOf(DisconnectReason.UNKNOWN_REASON), collector.stopCollecting().disconnectReasons())
         assertEquals(Room.State.DISCONNECTED, room.state)
         assertEquals(emptyList<Throwable>(), uncaughtRule.uncaught)
+    }
+
+    /**
+     * The policy is app code that does not suspend, so a CancellationException out of it is never the
+     * reconnect job's own cancellation. It counts as giving up like any other failure, instead of
+     * ending the job without closing the session or telling the room.
+     */
+    @Test
+    fun reconnectPolicyThrowingACancellationGivesUp() = runTest {
+        connect()
+        room.reconnectPolicy = policy { throw CancellationException("The policy gave up.") }
+        sdkFailures.expect("RTCEngine.reconnectPolicy")
+        val collector = EventCollector(room.events, coroutineRule.scope)
+
+        thread(name = "reconnect-runner") { disconnectPeerConnection() }.join(5_000)
+
+        assertEquals(listOf(DisconnectReason.UNKNOWN_REASON), collector.stopCollecting().disconnectReasons())
+        assertEquals(Room.State.DISCONNECTED, room.state)
+        assertTrue(component.rtcEngine().isClosed)
+    }
+
+    /**
+     * The reconnect job's give-up closes the session, then reports it. A report that fails must not
+     * fail the job: the session is closed either way.
+     */
+    @Test
+    fun failedReportOfAReconnectGiveUpIsContained() = runTest {
+        connect()
+        val engine = component.rtcEngine()
+        val failure = IllegalStateException("Disconnect report failed")
+        engine.listener = object : RTCEngine.Listener by room {
+            override fun onEngineDisconnected(reason: DisconnectReason, sessionId: Long?) {
+                throw failure
+            }
+        }
+        room.reconnectPolicy = policy { null }
+        sdkFailures.expect("RTCEngine.giveUp")
+
+        thread(name = "reconnect-runner") { disconnectPeerConnection() }.join(5_000)
+
+        assertTrue(engine.isClosed)
+        assertSame(failure, sdkFailures.failures.single().second)
     }
 
     /**
@@ -393,6 +444,147 @@ class ReconnectTeardownMockE2ETest : MockE2ETest() {
         assertFalse(closerThread.isAlive)
         assertNull(room.localParticipant.parkedRepublishesForTest())
         assertEquals(listOf(track), room.localParticipant.audioTrackPublications.map { it.second })
+    }
+
+    /**
+     * A full reconnect held up after it released its peer connections outlives the close() that gives
+     * up waiting for it, and the app's next call starts meanwhile. The rest of its teardown (the
+     * recorder and the signal connection) must not act on that call: the close released the old
+     * session's itself.
+     */
+    @Test
+    fun lateFullReconnectTeardownLeavesTheNextCallAlone() = runTest {
+        room.setReconnectionType(ReconnectType.FORCE_FULL_RECONNECT)
+        connect()
+        val engine = component.rtcEngine()
+        val rtcExecutor = HookingRTCExecutor()
+        overrideExecutorAndDispatcher(rtcExecutor, coroutineRule.dispatcher)
+        val nextCall = AtomicReference<Thread>()
+        val nextCallSocket = AtomicReference<MockWebSocket>()
+        val oldSubscriber = getSubscriberPeerConnection()
+        oldSubscriber.onDispose = {
+            // Inside the full reconnect's RTC block, on the reconnect job's thread.
+            oldSubscriber.onDispose = null
+            rtcExecutor.afterCurrentCall {
+                val driver = thread(name = "next-call") {
+                    room.disconnect()
+                    nextCallSocket.set(joinNextCall())
+                }
+                nextCall.set(driver)
+                driver.join(10_000)
+            }
+        }
+        disconnectPeerConnection()
+        val job = checkNotNull(engine.reconnectingJobForTest())
+
+        // Runs the job's first attempt, a full reconnect, on this thread.
+        testScheduler.advanceTimeBy(1000)
+
+        val driver = checkNotNull(nextCall.get()) { "The full reconnect never released its peer connections." }
+        assertFalse(driver.isAlive)
+        val socket = checkNotNull(nextCallSocket.get()) { "The next call never joined." }
+        assertTrue(job.isCompleted)
+        assertFalse("The late teardown closed the next call's signal connection.", socket.isClosed)
+        assertEquals(Room.State.CONNECTED, room.state)
+        assertTrue(component.audioRecordPrewarmer().isRecording)
+    }
+
+    /**
+     * A full reconnect whose session a close() ended while the job was held up at the start of its
+     * attempt leaves the transport's users alone: the close stopped them, and they may belong to the
+     * next session by now.
+     */
+    @Test
+    fun fullReconnectOfAnEndedSessionLeavesTheTransportUsersAlone() = runTest {
+        room.setReconnectionType(ReconnectType.FORCE_FULL_RECONNECT)
+        connect()
+        val engine = component.rtcEngine()
+        val room = room
+        val transportClosingThreads = Collections.synchronizedList(mutableListOf<Thread>())
+        val closer = AtomicReference<Thread>()
+        engine.listener = object : RTCEngine.Listener by room {
+            override fun onEngineReconnecting() {
+                // On the reconnect job's thread: a close() ends the session meanwhile, and gives up
+                // waiting for the job after its bound.
+                closer.set(thread(name = "closer") { engine.close() }.also { it.join(5_000) })
+                room.onEngineReconnecting()
+            }
+
+            override fun onTransportClosing() {
+                transportClosingThreads.add(Thread.currentThread())
+                room.onTransportClosing()
+            }
+        }
+        disconnectPeerConnection()
+
+        // Runs the job's first attempt, a full reconnect, on this thread.
+        testScheduler.advanceTimeBy(1000)
+
+        val closerThread = checkNotNull(closer.get()) { "The full reconnect never started." }
+        assertFalse(closerThread.isAlive)
+        assertEquals(listOf(closerThread), transportClosingThreads.toList())
+    }
+
+    /**
+     * Connects the room again from this thread, which is not the test's, and turns the microphone on:
+     * the app's next call. Returns that call's signal socket.
+     */
+    private fun joinNextCall(): MockWebSocket {
+        val socketsBefore = wsFactory.createdWebSocketCount
+        val connecting = CoroutineScope(Dispatchers.Unconfined).launch {
+            room.connect(TestData.EXAMPLE_URL, "token")
+        }
+        awaitBounded { wsFactory.createdWebSocketCount > socketsBefore }
+        val socket = wsFactory.ws
+        wsFactory.listener.onOpen(socket, createOpenResponse(wsFactory.request))
+        simulateMessageFromServer(TestData.JOIN)
+        connectPeerConnection()
+        awaitBounded { connecting.isCompleted }
+        assertTrue(runBlocking { room.localParticipant.setMicrophoneEnabled(true) })
+        return socket
+    }
+
+    /**
+     * Runs RTC-thread calls inline, as the default test executor does. It can also run a hook on a
+     * thread once the outermost RTC-thread call that thread is in has returned: a point in a teardown
+     * that no lock or callback of the SDK marks.
+     */
+    private class HookingRTCExecutor : AbstractExecutorService() {
+        /** How many RTC-thread calls the thread is in. */
+        private val depth = ThreadLocal<Int>()
+
+        @Volatile
+        private var pending: Pair<Thread, () -> Unit>? = null
+
+        /** Runs [hook] on this thread once the outermost RTC-thread call it is in has returned. */
+        fun afterCurrentCall(hook: () -> Unit) {
+            pending = Thread.currentThread() to hook
+        }
+
+        override fun execute(command: Runnable) {
+            val outer = depth.get() ?: 0
+            depth.set(outer + 1)
+            try {
+                command.run()
+            } finally {
+                depth.set(outer)
+            }
+            val hook = pending
+            if (outer == 0 && hook != null && hook.first === Thread.currentThread()) {
+                pending = null
+                hook.second()
+            }
+        }
+
+        override fun shutdown() = Unit
+
+        override fun shutdownNow(): MutableList<Runnable> = mutableListOf()
+
+        override fun isShutdown(): Boolean = false
+
+        override fun isTerminated(): Boolean = false
+
+        override fun awaitTermination(timeout: Long, unit: TimeUnit): Boolean = true
     }
 
     /**
@@ -554,6 +746,39 @@ class ReconnectTeardownMockE2ETest : MockE2ETest() {
                 throw IllegalStateException("Post-reconnect work failed")
             }
         }
+        sdkFailures.expect("RTCEngine.postReconnect")
+        disconnectPeerConnection()
+        testScheduler.advanceTimeBy(1000)
+        val job = checkNotNull(engine.reconnectingJobForTest())
+
+        reconnectWebsocket()
+        connectPeerConnection()
+        advanceUntilIdle()
+
+        assertEquals(emptyList<Throwable>(), uncaughtRule.uncaught)
+        assertTrue(job.isCompleted)
+        assertFalse(job.isCancelled)
+        assertEquals(ConnectionState.CONNECTED, engine.connectionState)
+        assertEquals(Room.State.CONNECTED, room.state)
+    }
+
+    /**
+     * A CancellationException out of the work after a successful reconnect, while the reconnect itself
+     * was not cancelled, is a failure of that work like any other: the connection stays up and the
+     * reconnect ends normally.
+     */
+    @Test
+    fun cancellationOutOfPostReconnectWorkKeepsTheConnection() = runTest {
+        room.setReconnectionType(ReconnectType.FORCE_FULL_RECONNECT)
+        connect()
+        val engine = component.rtcEngine()
+        val room = room
+        engine.listener = object : RTCEngine.Listener by room {
+            override suspend fun onPostReconnect(isFullReconnect: Boolean) {
+                throw CancellationException("Post-reconnect work was cancelled")
+            }
+        }
+        sdkFailures.expect("RTCEngine.postReconnect")
         disconnectPeerConnection()
         testScheduler.advanceTimeBy(1000)
         val job = checkNotNull(engine.reconnectingJobForTest())

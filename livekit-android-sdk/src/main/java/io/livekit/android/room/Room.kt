@@ -1096,8 +1096,14 @@ constructor(
                 e.rethrowIfCancellationSignal()
                 // Recovery must happen here in the switch job itself: the caller may
                 // have gone away. Guarded so a switch that was replaced can never
-                // tear down its successor.
-                handleDisconnect(DisconnectReason.JOIN_FAILURE, targetSessionId = switchSessionId, expectedSwitchJob = myJob)
+                // tear down its successor. The new room may have admitted this
+                // participant already: it is told that the participant leaves.
+                handleDisconnect(
+                    DisconnectReason.JOIN_FAILURE,
+                    targetSessionId = switchSessionId,
+                    expectedSwitchJob = myJob,
+                    sendLeave = true,
+                )
                 throw e
             }
         }
@@ -1189,8 +1195,8 @@ constructor(
             return
         }
         // A session still open by now (a connection attempt that completed after its teardown)
-        // goes down before the local tracks it may still send.
-        runContained("close the engine") { engine.close() }
+        // goes down before the local tracks it may still send, and its server is told.
+        runContained("close the engine") { engine.close(sendLeave = true) }
         // An earlier disconnect that retained local media leaves tracks and the
         // audio session alive. Disposal is idempotent, so always run it rather
         // than branching on a state snapshot that may race a concurrent
@@ -1665,8 +1671,9 @@ constructor(
     ) {
         var round = 1
         while (true) {
-            if (expectedSwitchJob == null) {
-                cancelAndJoinInFlight(reason, targetSessionId, endedByEngine)
+            if (expectedSwitchJob == null && !cancelAndJoinInFlight(reason, targetSessionId, endedByEngine)) {
+                // The session went stale meanwhile: whoever replaced it owns the room.
+                break
             }
             beforeTeardownLock?.invoke()
             val lastRound = round >= MAX_TEARDOWN_ROUNDS
@@ -1684,8 +1691,11 @@ constructor(
      *
      * A connect attempt is cancelled with a [ConnectAbortedException] for [reason], so that [connect]
      * rolls back with it and, when [endedByEngine], fails with it.
+     *
+     * @return false when [targetSessionId] has gone stale since the caller checked it: a newer
+     * connect or switch owns the room, and there is nothing left to cancel or tear down.
      */
-    private suspend fun cancelAndJoinInFlight(reason: DisconnectReason, targetSessionId: Long?, endedByEngine: Boolean) {
+    private suspend fun cancelAndJoinInFlight(reason: DisconnectReason, targetSessionId: Long?, endedByEngine: Boolean): Boolean {
         // Abort any in-flight switch before tearing down, outside the state
         // lock: the aborted switch's own failure recovery re-enters here and
         // needs the lock to run to completion.
@@ -1698,6 +1708,11 @@ constructor(
         switchAttemptJob?.takeIf { targetSessionId == null || it.sessionId == targetSessionId }?.job?.let {
             it.cancel()
             it.join()
+        }
+        if (isStale(targetSessionId)) {
+            // A switch that replaced the session was not cancelled, and holds switchMutex for as long
+            // as it runs: the wait below would last for all of it.
+            return false
         }
         // A switch replaced by a newer one may still be tearing the old transport down under
         // switchMutex, with the engine marked closed: the engine close below would skip that
@@ -1719,6 +1734,7 @@ constructor(
             it.cancel(ConnectAbortedException(reason, endedByEngine))
             it.join()
         }
+        return true
     }
 
     /**

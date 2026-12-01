@@ -16,6 +16,7 @@
 
 package io.livekit.android.room
 
+import io.livekit.android.events.DisconnectReason
 import io.livekit.android.events.RoomEvent
 import io.livekit.android.room.participant.Participant
 import io.livekit.android.room.track.LocalVideoTrack
@@ -28,6 +29,7 @@ import io.livekit.android.test.mock.MockEglBase
 import io.livekit.android.test.mock.MockRTCThreadToken
 import io.livekit.android.test.mock.MockVideoStreamTrack
 import io.livekit.android.test.mock.TestData
+import io.livekit.android.test.util.awaitBounded
 import io.livekit.android.test.util.toPBByteString
 import io.livekit.android.util.flow
 import io.livekit.android.util.toOkioByteString
@@ -41,6 +43,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import livekit.LivekitRtc
+import livekit.org.webrtc.MockPeerConnectionFactory
 import livekit.org.webrtc.PeerConnection
 import livekit.org.webrtc.VideoCapturer
 import livekit.org.webrtc.VideoSource
@@ -386,6 +389,101 @@ class SwitchRoomMockE2ETest : MockE2ETest() {
         assertTrue(oldSubscriber.isDisposed)
         connect()
         assertEquals(Room.State.CONNECTED, room.state)
+    }
+
+    /**
+     * A switch that fails after the new room admitted this participant (here the new room's peer
+     * connections cannot be built) tells that room it leaves. Closing the socket alone would leave the
+     * room waiting for a participant that never comes back.
+     */
+    @Test
+    fun switchFailingAfterTheJoinResponseTellsTheNewRoomItLeaves() = runTest {
+        connect()
+        val factory = component.peerConnectionFactory() as MockPeerConnectionFactory
+        // The new room's publisher is built, its subscriber is not.
+        factory.peerConnectionLimit = factory.peerConnections.size + 1
+        val collector = EventCollector(room.events, coroutineRule.scope)
+        val socketsBefore = wsFactory.createdWebSocketCount
+
+        val job = launchSwitch()
+        testScheduler.advanceTimeBy(1000)
+        assertEquals(socketsBefore + 1, wsFactory.createdWebSocketCount)
+        val newRoomSocket = wsFactory.ws
+        wsFactory.listener.onOpen(newRoomSocket, createOpenResponse(wsFactory.request))
+        simulateMessageFromServer(TestData.JOIN_B)
+        advanceUntilIdle()
+        job.join()
+
+        assertTrue(switchResult!!.isFailure)
+        assertEquals(Room.State.DISCONNECTED, room.state)
+        assertTrue(
+            "The new room was not told that the participant leaves.",
+            newRoomSocket.sentSignalRequests().any { it.hasLeave() },
+        )
+        val reasons = collector.stopCollecting().filterIsInstance<RoomEvent.Disconnected>().map { it.reason }
+        assertEquals(listOf(DisconnectReason.JOIN_FAILURE), reasons)
+    }
+
+    /**
+     * A disconnect report for a session that a newer switch replaced while the report was on its way
+     * leaves that switch alone: it neither waits for the switch to finish nor tears it down.
+     *
+     * The report arrives while the switch that started its session still tears the old room's
+     * connection down; it cancels that switch and waits for it. The app switches again meanwhile.
+     */
+    @Test
+    fun disconnectReportOfAReplacedSessionDoesNotWaitForTheNewerSwitch() = runTest {
+        connect()
+        val reportedSession = room.sessionId + 1
+        val oldSubscriber = getSubscriberPeerConnection()
+        val inTeardown = CountDownLatch(1)
+        val releaseTeardown = CountDownLatch(1)
+        oldSubscriber.onDispose = {
+            oldSubscriber.onDispose = null
+            inTeardown.countDown()
+            releaseTeardown.await(10, TimeUnit.SECONDS)
+        }
+        val socketsBefore = wsFactory.createdWebSocketCount
+        val firstOutcome = AtomicReference<Result<Unit>>()
+        val secondOutcome = AtomicReference<Result<Unit>>()
+        val parked = setOf(Thread.State.WAITING, Thread.State.TIMED_WAITING)
+        val firstSwitch = thread(name = "first-switch") {
+            firstOutcome.set(runBlocking { room.switchRoom("ws://www.example-b.com", "token_b") })
+        }
+        val reporter: Thread
+        val secondSwitch: Thread
+        try {
+            assertTrue("The first switch never tore the old connection down.", inTeardown.await(5, TimeUnit.SECONDS))
+            assertEquals(reportedSession, room.sessionId)
+            reporter = thread(name = "reporter") { room.onEngineDisconnected(DisconnectReason.UNKNOWN_REASON, reportedSession) }
+            // The report cancelled the first switch, and waits for it to unwind.
+            awaitBounded { reporter.state in parked }
+            secondSwitch = thread(name = "second-switch") {
+                secondOutcome.set(runBlocking { room.switchRoom("ws://www.example-c.com", "token_c") })
+            }
+            // The second switch waits for the first to let go of the old connection.
+            awaitBounded { room.sessionId == reportedSession + 1 && secondSwitch.state in parked }
+        } finally {
+            releaseTeardown.countDown()
+        }
+        firstSwitch.join(5_000)
+        assertFalse(firstSwitch.isAlive)
+        // The second switch now joins the new room, and waits for its answer.
+        awaitBounded { wsFactory.createdWebSocketCount == socketsBefore + 1 }
+        val reportReturned = try {
+            reporter.join(3_000)
+            !reporter.isAlive
+        } finally {
+            completeSwitchHandshake(joinResponse = TestData.joinResponse(roomName = "room_c_name"))
+            secondSwitch.join(5_000)
+            reporter.join(5_000)
+        }
+
+        assertTrue("The report of a replaced session waited for the newer switch.", reportReturned)
+        assertEquals(true, firstOutcome.get()?.isFailure)
+        assertEquals(true, secondOutcome.get()?.isSuccess)
+        assertEquals(Room.State.CONNECTED, room.state)
+        assertEquals("room_c_name", room.name)
     }
 
     /**

@@ -393,6 +393,7 @@ class RoomTeardownWaitMockE2ETest : MockE2ETest() {
         }
         val factoryReleased = AtomicBoolean(false)
         component.closeableManager().registerClosable { factoryReleased.set(true) }
+        sdkFailures.expect("RTCEngine.teardown")
 
         room.release()
 
