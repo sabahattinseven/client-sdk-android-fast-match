@@ -210,7 +210,10 @@ internal constructor(
     private val publisherObserver = PublisherTransportObserver(this, client, rtcThreadToken)
     private val subscriberObserver = SubscriberTransportObserver(this, client, rtcThreadToken)
 
+    @Volatile
     internal var publisher: PeerConnectionTransport? = null
+
+    @Volatile
     private var subscriber: PeerConnectionTransport? = null
 
     private var reliableDataChannel: DataChannel? = null
@@ -230,8 +233,26 @@ internal constructor(
 
     private var isSubscriberPrimary = false
 
+    /**
+     * True while no session is open: before the first join, and from the start of [close] or
+     * [switchSession] until a join receives its JoinResponse, or until a failed switch hands what
+     * it left open back to [close]. A full reconnect leaves it false. Safe to read from any thread.
+     */
     @Volatile
-    private var isClosed = true
+    internal var isClosed = true
+        private set
+
+    /**
+     * Whether a publish may start: the engine is open and its session has a publisher. False as
+     * soon as [close] or [switchSession] begins, and during a full reconnect from its teardown
+     * until the rejoin has built the new publisher.
+     *
+     * Neither [connectionState], which close() sets last, after the publisher is gone, nor whether
+     * the signal session ended: that stays so through every connect, resume and switch until the
+     * transport connects, and the publishes made meanwhile are legitimate.
+     */
+    internal val isPublishable: Boolean
+        get() = !isClosed && publisher != null
 
     @Volatile
     private var hasPublished = false
@@ -532,6 +553,11 @@ internal constructor(
         // Suspend until signal client receives message confirming track publication.
         return withDeadline(20.seconds) {
             suspendCancellableCoroutine { cont ->
+                // This block runs even for a caller that is already cancelled. Its request must not
+                // be sent: queued requests outlive a closing session, so a later one could get it.
+                if (!cont.isActive) {
+                    return@suspendCancellableCoroutine
+                }
                 synchronized(pendingTrackResolvers) {
                     pendingTrackResolvers[cid] = cont
                 }

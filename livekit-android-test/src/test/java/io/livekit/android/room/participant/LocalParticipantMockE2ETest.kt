@@ -24,8 +24,10 @@ import com.google.protobuf.ByteString
 import io.livekit.android.ConnectOptions
 import io.livekit.android.events.ParticipantEvent
 import io.livekit.android.events.RoomEvent
+import io.livekit.android.room.ConnectionState
 import io.livekit.android.room.DefaultsManager
 import io.livekit.android.room.RTCEngine
+import io.livekit.android.room.ReconnectType
 import io.livekit.android.room.Room
 import io.livekit.android.room.RoomException
 import io.livekit.android.room.track.LocalVideoTrack
@@ -48,19 +50,25 @@ import io.livekit.android.test.mock.MockVideoStreamTrack
 import io.livekit.android.test.mock.TestData
 import io.livekit.android.test.mock.camera.MockCameraProvider
 import io.livekit.android.test.mock.room.track.createMockLocalAudioTrack
+import io.livekit.android.test.util.queuedRequestsForTest
 import io.livekit.android.test.util.toPBByteString
 import io.livekit.android.util.flow
 import io.livekit.android.util.toOkioByteString
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.takeWhile
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import livekit.LivekitModels
@@ -84,6 +92,8 @@ import org.mockito.kotlin.argThat
 import org.mockito.kotlin.whenever
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration.Companion.seconds
 
 @ExperimentalCoroutinesApi
@@ -1110,6 +1120,86 @@ class LocalParticipantMockE2ETest : MockE2ETest() {
         assertTrue(!didThrow)
         assertTrue(success != null)
         assertFalse(success!!)
+    }
+
+    /**
+     * Starts a full reconnect and stops where it waits for the rejoin's JoinResponse: the old
+     * transport is gone and the new publisher does not exist yet.
+     */
+    private suspend fun TestScope.enterFullReconnectRejoinWindow() {
+        room.setReconnectionType(ReconnectType.FORCE_FULL_RECONNECT)
+        connect()
+        disconnectPeerConnection()
+        testScheduler.advanceTimeBy(1000)
+        val engine = component.rtcEngine()
+        assertNull(engine.publisher)
+        assertEquals(ConnectionState.RECONNECTING, engine.connectionState)
+    }
+
+    /**
+     * Refused like a publish without a connection, before it starts the microphone or queues an
+     * AddTrack that the rejoin would then send.
+     */
+    @Test
+    fun publishWithoutPublisherDuringFullReconnectIsRefused() = runTest {
+        enterFullReconnectRejoinWindow()
+        val recorder = component.audioRecordPrewarmer()
+        val prewarmsBefore = recorder.prewarmCount
+        val track = room.localParticipant.createAudioTrack()
+
+        assertFalse(room.localParticipant.publishAudioTrack(track))
+
+        assertEquals(prewarmsBefore, recorder.prewarmCount)
+        assertTrue(component.rtcEngine().client.queuedRequestsForTest().none { it.hasAddTrack() })
+    }
+
+    @Test
+    fun publishVideoWithoutPublisherDuringFullReconnectIsRefused() = runTest {
+        enterFullReconnectRejoinWindow()
+
+        assertFalse(room.localParticipant.publishVideoTrack(createLocalTrack()))
+
+        assertTrue(component.rtcEngine().client.queuedRequestsForTest().none { it.hasAddTrack() })
+    }
+
+    /**
+     * A cancelled publish ends as a cancellation, never with another exception: in a scope
+     * without a handler, such as the engine's, any other exception ends the app.
+     */
+    @Test
+    fun cancelledPublishWithoutPublisherEndsAsCancellation() = runTest {
+        enterFullReconnectRejoinWindow()
+        val track = room.localParticipant.createAudioTrack()
+        val cid = track.rtcTrack.id()
+        val uncaught = Collections.synchronizedList(mutableListOf<Throwable>())
+        val engineLikeScope = CoroutineScope(
+            coroutineRule.dispatcher + SupervisorJob() + CoroutineExceptionHandler { _, e -> uncaught += e },
+        )
+        val outcome = AtomicReference<Any>()
+        try {
+            engineLikeScope.launch {
+                coroutineContext.job.cancel()
+                try {
+                    outcome.set(room.localParticipant.publishAudioTrack(track))
+                } catch (e: CancellationException) {
+                    outcome.set(e)
+                    throw e
+                }
+            }.join()
+
+            assertEquals(emptyList<Throwable>(), uncaught.toList())
+            assertTrue("Expected a cancellation, got ${outcome.get()}", outcome.get() is CancellationException)
+            val engine = component.rtcEngine()
+            assertTrue(engine.client.queuedRequestsForTest().none { it.hasAddTrack() && it.addTrack.cid == cid })
+
+            // The rejoin replays whatever is still queued onto the new socket.
+            reconnectWebsocket()
+            runCurrent()
+            assertNotNull(engine.publisher)
+            assertTrue(wsFactory.ws.sentSignalRequests().none { it.hasAddTrack() && it.addTrack.cid == cid })
+        } finally {
+            engineLikeScope.cancel()
+        }
     }
 
     @Test

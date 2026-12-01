@@ -1,0 +1,244 @@
+/*
+ * Copyright 2026 LiveKit, Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package io.livekit.android.room.participant
+
+import io.livekit.android.test.MockE2ETest
+import io.livekit.android.test.mock.MockAudioStreamTrack
+import io.livekit.android.test.mock.room.track.createMockLocalAudioTrack
+import io.livekit.android.test.util.awaitBounded
+import io.livekit.android.test.util.lockForTest
+import io.livekit.android.test.util.parkedRepublishesForTest
+import io.livekit.android.test.util.queuedRequestsForTest
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
+import livekit.LivekitRtc
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
+
+/**
+ * A publish racing the end of its session on another thread: an app disconnect or a server Leave
+ * closing the engine while a reconnect republishes its tracks, or while an app publish runs. The
+ * publish must end as a cancellation or a refusal, never with an exception that escapes to the
+ * thread (which ends the app), and must send no AddTrack once its session is closing.
+ */
+@ExperimentalCoroutinesApi
+@RunWith(RobolectricTestRunner::class)
+class RepublishTeardownMockE2ETest : MockE2ETest() {
+
+    private val uncaught: MutableList<Throwable> = Collections.synchronizedList(mutableListOf())
+
+    /**
+     * Shaped like the engine's session scope, where the reconnect job republishes: what escapes a
+     * coroutine there goes to the thread's uncaught exception handler. Recorded here instead.
+     */
+    private fun engineLikeScope() = CoroutineScope(
+        coroutineRule.dispatcher + SupervisorJob() + CoroutineExceptionHandler { _, e -> uncaught += e },
+    )
+
+    /**
+     * Crash B. close() cancels the reconnect job, disposes the publisher and then waits for the
+     * recorder lock, which the republish holds while it starts the microphone. Once the start
+     * returns, the republish must stop as a cancellation: no AddTrack, no publish on the disposed
+     * publisher, and its publication stays parked for the next session.
+     */
+    @Test
+    fun closeWhileRepublishStartsTheRecorderEndsAsCancellation() = runTest {
+        room.keepLocalMediaOnDisconnect = true
+        connect()
+        val engine = component.rtcEngine()
+        // The Dagger singletons, so that close() and the republish contend for the real lock.
+        val gate = component.audioRecorderGate()
+        val recorder = component.audioRecordPrewarmer()
+        val gateLock = gate.lockForTest()
+        val track = room.localParticipant.createAudioTrack()
+        assertTrue(room.localParticipant.publishAudioTrack(track))
+        val cid = track.rtcTrack.id()
+        // What a full reconnect does before it republishes.
+        room.localParticipant.prepareForFullReconnect()
+        gate.onTransportClosed()
+
+        val publishingThread = Thread.currentThread()
+        val republishJob = AtomicReference<Job>()
+        val closer = AtomicReference<Thread>()
+        var queuedWhileParked: List<LivekitRtc.SignalRequest>? = null
+        recorder.onPrewarm = {
+            recorder.onPrewarm = null
+            // close() cancels the reconnect job before it tears the session down.
+            republishJob.get().cancel()
+            closer.set(thread(name = "closer") { engine.close() })
+            // close() has disposed the publisher and now waits for the lock this start holds.
+            awaitBounded { engine.publisher == null }
+        }
+        recorder.onStop = {
+            // close()'s stop, made while it holds the lock and has not marked the engine
+            // disconnected yet. Keep it here until the republish has decided, and read the queue
+            // before close() clears it.
+            if (Thread.currentThread() === closer.get()) {
+                recorder.onStop = null
+                awaitBounded { gateLock.hasQueuedThread(publishingThread) || republishJob.get().isCompleted }
+                queuedWhileParked = engine.client.queuedRequestsForTest()
+            }
+        }
+        val scope = engineLikeScope()
+        try {
+            scope.launch {
+                // The launch may run before it returns: take the job from inside.
+                republishJob.set(coroutineContext.job)
+                room.localParticipant.republishTracks()
+            }.join()
+            val closerThread = checkNotNull(closer.get()) { "The republish never started the recorder." }
+            closerThread.join(5_000)
+
+            assertFalse(closerThread.isAlive)
+            assertEquals(emptyList<Throwable>(), uncaught.toList())
+            assertEquals(listOf(track), room.localParticipant.parkedRepublishesForTest()?.map { it.track })
+            assertTrue(queuedWhileParked!!.none { it.hasAddTrack() && it.addTrack.cid == cid })
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    /**
+     * The same race without the recorder: close() runs to completion while the republish reads
+     * its track, after the connection checks. The republish ends as a cancellation, so the
+     * publication stays parked even without retained media, and it sends no AddTrack.
+     */
+    @Test
+    fun closeWhileRepublishReadsTheTrackIdEndsAsCancellation() = runTest {
+        connect()
+        val engine = component.rtcEngine()
+        val rtcTrack = MockAudioStreamTrack(id = "republished_cid")
+        val track = createMockLocalAudioTrack(mediaTrack = rtcTrack)
+        assertTrue(room.localParticipant.publishAudioTrack(track))
+        room.localParticipant.prepareForFullReconnect()
+
+        val republishJob = AtomicReference<Job>()
+        val closedWhileReading = AtomicBoolean(false)
+        rtcTrack.onId = {
+            rtcTrack.onId = null
+            republishJob.get().cancel()
+            val closer = thread(name = "closer") { engine.close() }
+            closer.join(5_000)
+            closedWhileReading.set(!closer.isAlive && engine.publisher == null)
+        }
+        val outcome = AtomicReference<Throwable>()
+        val scope = engineLikeScope()
+        try {
+            scope.launch {
+                republishJob.set(coroutineContext.job)
+                try {
+                    room.localParticipant.republishTracks()
+                } catch (e: CancellationException) {
+                    outcome.set(e)
+                    throw e
+                }
+            }.join()
+
+            assertTrue(closedWhileReading.get())
+            assertEquals(emptyList<Throwable>(), uncaught.toList())
+            assertTrue(outcome.get() is CancellationException)
+            assertEquals(listOf(track), room.localParticipant.parkedRepublishesForTest()?.map { it.track })
+            assertTrue(engine.client.queuedRequestsForTest().none { it.hasAddTrack() && it.addTrack.cid == "republished_cid" })
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    /**
+     * A publish nobody cancelled, such as an app publish, whose session closes while it reads its
+     * track: it fails like any publish without a connection, by returning false.
+     */
+    @Test
+    fun publishWhoseSessionClosesWhileReadingTheTrackIdReturnsFalse() = runTest {
+        connect()
+        val engine = component.rtcEngine()
+        val rtcTrack = MockAudioStreamTrack(id = "published_cid")
+        val track = createMockLocalAudioTrack(mediaTrack = rtcTrack)
+        val closedWhileReading = AtomicBoolean(false)
+        rtcTrack.onId = {
+            rtcTrack.onId = null
+            val closer = thread(name = "closer") { engine.close() }
+            closer.join(5_000)
+            closedWhileReading.set(!closer.isAlive && engine.publisher == null)
+        }
+
+        val published = room.localParticipant.publishAudioTrack(track)
+
+        assertTrue(closedWhileReading.get())
+        assertFalse(published)
+    }
+
+    /**
+     * A publish nobody cancelled whose microphone start straddles close(): close() has disposed
+     * the publisher and waits for the recorder lock, but has not marked the engine disconnected
+     * yet. The publish is refused before its AddTrack.
+     */
+    @Test
+    fun publishWhileTheSessionClosesIsRefusedBeforeAddTrack() = runTest {
+        connect()
+        val engine = component.rtcEngine()
+        val recorder = component.audioRecordPrewarmer()
+        val gateLock = component.audioRecorderGate().lockForTest()
+        val track = room.localParticipant.createAudioTrack()
+        val cid = track.rtcTrack.id()
+
+        val publishingThread = Thread.currentThread()
+        val publishDone = AtomicBoolean(false)
+        val closer = AtomicReference<Thread>()
+        var queuedWhileClosing: List<LivekitRtc.SignalRequest>? = null
+        recorder.onPrewarm = {
+            recorder.onPrewarm = null
+            closer.set(thread(name = "closer") { engine.close() })
+            awaitBounded { engine.publisher == null }
+        }
+        recorder.onStop = {
+            if (Thread.currentThread() === closer.get()) {
+                recorder.onStop = null
+                awaitBounded { gateLock.hasQueuedThread(publishingThread) || publishDone.get() }
+                queuedWhileClosing = engine.client.queuedRequestsForTest()
+            }
+        }
+
+        val published = try {
+            room.localParticipant.publishAudioTrack(track)
+        } finally {
+            publishDone.set(true)
+            closer.get()?.join(5_000)
+        }
+
+        val closerThread = checkNotNull(closer.get()) { "The publish never started the recorder." }
+        assertFalse(closerThread.isAlive)
+        assertFalse(published)
+        val addTracks = queuedWhileClosing!! + wsFactory.ws.sentSignalRequests()
+        assertTrue(addTracks.none { it.hasAddTrack() && it.addTrack.cid == cid })
+    }
+}

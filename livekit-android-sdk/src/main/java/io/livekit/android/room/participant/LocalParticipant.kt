@@ -70,6 +70,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -510,12 +511,23 @@ internal constructor(
             return false
         }
 
-        // Publishing makes libwebrtc start recording once the offer is answered. The recorder
-        // has to be running by then, see AudioRecorderGate.
-        track.recorderGate.acquire(track, track.options)?.let { failure ->
+        fun refuse(failure: TrackException.PublishException): Boolean {
             publishListener?.onPublishFailure(failure)
             eventBus.postEvent(ParticipantEvent.LocalTrackPublicationFailed(this, track, failure), scope)
             return false
+        }
+
+        // A cancelled publish ends as a cancellation. One that cannot happen must not start the
+        // recorder, which nothing would hold afterwards.
+        currentCoroutineContext().ensureActive()
+        if (!engine.isPublishable) {
+            return refuse(TrackException.PublishException("Not connected!"))
+        }
+
+        // Publishing makes libwebrtc start recording once the offer is answered. The recorder
+        // has to be running by then, see AudioRecorderGate.
+        track.recorderGate.acquire(track, track.options)?.let { failure ->
+            return refuse(failure)
         }
 
         val encodings = listOf(
@@ -695,6 +707,9 @@ internal constructor(
         encodings: List<RtpParameters.Encoding> = emptyList(),
         publishListener: PublishListener? = null,
     ): LocalTrackPublication? {
+        // A publish cancelled by a teardown (the reconnect or switch job it runs in) must end as a
+        // cancellation, never as a reported failure: callers such as republishTracks park on it.
+        currentCoroutineContext().ensureActive()
         if (track.isDisposed) {
             LKLog.w { "Attempting to publish a disposed track, ignoring." }
             return null
@@ -728,7 +743,8 @@ internal constructor(
             return null
         }
 
-        if (engine.connectionState == ConnectionState.DISCONNECTED) {
+        // connectionState alone lags: close() sets it last, after it disposed the publisher.
+        if (engine.connectionState == ConnectionState.DISCONNECTED || !engine.isPublishable) {
             onPublishFailure(TrackException.PublishException("Not connected!"))
             return null
         }
@@ -748,8 +764,12 @@ internal constructor(
         var senderTransceiver: SenderTransceiverHandle? = null
         var previousTrackTransceiver: RtpTransceiver? = null
         suspend fun negotiate() {
+            currentCoroutineContext().ensureActive()
+            // The session closed since the checks above, while this publish was blocked.
             if (this.engine.publisher == null) {
-                throw IllegalStateException("publisher is not configured yet!")
+                val exception = TrackException.PublishException("publisher is not configured yet!")
+                onPublishFailure(exception)
+                throw exception
             }
 
             val transInit = RtpTransceiverInit(

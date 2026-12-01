@@ -28,6 +28,7 @@ import io.livekit.android.test.mock.MockDataChannel
 import io.livekit.android.test.mock.MockPeerConnection
 import io.livekit.android.test.mock.SignalRequestHandler
 import io.livekit.android.test.mock.TestData
+import io.livekit.android.test.util.queuedRequestsForTest
 import io.livekit.android.test.util.toPBByteString
 import io.livekit.android.util.TimeoutException
 import io.livekit.android.util.flow
@@ -39,6 +40,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.takeWhile
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import livekit.LivekitModels
@@ -660,6 +663,30 @@ class RTCEngineMockE2ETest : MockE2ETest() {
                 TestData.LOCAL_TRACK_PUBLISHED.trackPublished.track.sid,
                 secondPublish.getCompleted().sid,
             )
+        } finally {
+            supervisor.cancel()
+        }
+    }
+
+    /**
+     * A caller that is already cancelled must not send its AddTrack: queued requests outlive a
+     * closing session, so a later session could receive it.
+     */
+    @Test
+    fun addTrackFromACancelledCallerSendsNothing() = runTest {
+        connect()
+        val supervisor = CoroutineScope(coroutineRule.dispatcher + SupervisorJob())
+        try {
+            val request = supervisor.launch {
+                coroutineContext.job.cancel()
+                rtcEngine.addTrack("cancelled_cid", "audio", LivekitModels.TrackType.AUDIO, stream = null)
+            }
+            request.join()
+
+            assertTrue(request.isCancelled)
+            val addTracks = (rtcEngine.client.queuedRequestsForTest() + wsFactory.ws.sentSignalRequests())
+                .filter { it.hasAddTrack() }
+            assertEquals(emptyList<LivekitRtc.SignalRequest>(), addTracks)
         } finally {
             supervisor.cancel()
         }

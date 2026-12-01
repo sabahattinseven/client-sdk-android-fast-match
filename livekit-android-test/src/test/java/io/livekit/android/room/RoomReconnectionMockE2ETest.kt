@@ -28,13 +28,18 @@ import io.livekit.android.test.mock.SignalRequestHandler
 import io.livekit.android.test.mock.TestData
 import io.livekit.android.test.mock.createMediaStreamId
 import io.livekit.android.test.mock.room.track.createMockLocalAudioTrack
+import io.livekit.android.test.util.queuedRequestsForTest
 import io.livekit.android.test.util.toPBByteString
 import io.livekit.android.util.toOkioByteString
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import livekit.LivekitRtc
 import livekit.org.webrtc.PeerConnection
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -239,6 +244,38 @@ class RoomReconnectionMockE2ETest : MockE2ETest() {
         val sentIceServers = TestData.RECONNECT.reconnect.iceServersList
             .map { server -> server.toWebrtc() }
         assertEquals(sentIceServers, rtcConfig.iceServers)
+    }
+
+    /**
+     * A resume keeps the session and its publisher, so a publish made while it runs goes ahead:
+     * its AddTrack waits in the queue and is sent once the connection is back.
+     */
+    @Test
+    fun publishDuringResumeIsSentOnceResumed() = runTest {
+        room.setReconnectionType(ReconnectType.FORCE_SOFT_RECONNECT)
+        connect()
+        val engine = component.rtcEngine()
+        disconnectPeerConnection()
+        // Wait so that the reconnect job properly starts first.
+        testScheduler.advanceTimeBy(1000)
+        assertEquals(ConnectionState.RESUMING, engine.connectionState)
+
+        val track = room.localParticipant.createAudioTrack()
+        val cid = track.rtcTrack.id()
+        val publish = async(StandardTestDispatcher(testScheduler)) {
+            room.localParticipant.publishAudioTrack(track)
+        }
+        runCurrent()
+        assertEquals(ConnectionState.RESUMING, engine.connectionState)
+        assertFalse(publish.isCompleted)
+        assertTrue(engine.client.queuedRequestsForTest().any { it.hasAddTrack() && it.addTrack.cid == cid })
+
+        reconnectWebsocket()
+        connectPeerConnection()
+        advanceUntilIdle()
+
+        assertTrue(publish.await())
+        assertTrue(wsFactory.ws.sentSignalRequests().any { it.hasAddTrack() && it.addTrack.cid == cid })
     }
 
     @Test
