@@ -29,6 +29,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import livekit.org.webrtc.PeerConnection
+import livekit.org.webrtc.VideoSink
+import livekit.org.webrtc.VideoTrack
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -234,6 +236,57 @@ class FastMatchSessionMockE2ETest : MockE2ETest() {
 
         val result = session.sendChat("hello")
         assertTrue(result.isSuccess)
+    }
+
+    /**
+     * One room event the session fails to handle must not leave it deaf to the events after it.
+     */
+    @Test
+    fun roomEventItFailsToHandleDoesNotStopTheSession() = runTest {
+        sdkFailures.expect("FastMatchSession.events")
+        startCollectors()
+        assertTrue(joinFirstMatch().isSuccess)
+        simulateMessageFromServer(TestData.PARTICIPANT_JOIN)
+        advanceUntilIdle()
+        assertEquals(FastMatchState.IN_MATCH, session.state.value)
+
+        // The session cannot attach its first-frame sink to this track, so handling its
+        // TrackSubscribed event throws.
+        room.onAddTrack(
+            MockRtpReceiver.create(),
+            VideoTrackRefusingSinks(),
+            arrayOf(
+                MockMediaStream(
+                    id = createMediaStreamId(
+                        TestData.REMOTE_PARTICIPANT.sid,
+                        TestData.REMOTE_VIDEO_TRACK.sid,
+                    ),
+                ),
+            ),
+        )
+        advanceUntilIdle()
+        assertTrue(collectedEvents.any { it is FastMatchEvent.PeerVideoReady })
+
+        simulateMessageFromServer(TestData.PARTICIPANT_DISCONNECT)
+        advanceUntilIdle()
+
+        val ended = collectedEvents.filterIsInstance<FastMatchEvent.MatchEnded>()
+        assertEquals(listOf(MatchEndReason.PEER_LEFT), ended.map { it.reason })
+        assertEquals(FastMatchState.WAITING_FOR_PEER, session.state.value)
+    }
+
+    private class VideoTrackRefusingSinks : VideoTrack(1L) {
+        override fun id() = "video_track_refusing_sinks"
+        override fun kind() = VIDEO_TRACK_KIND
+        override fun enabled() = true
+        override fun setEnabled(enable: Boolean) = true
+        override fun state() = State.LIVE
+        override fun shouldReceive() = true
+        override fun setShouldReceive(shouldReceive: Boolean) {}
+        override fun isDisposed() = false
+        override fun dispose() {}
+        override fun addSink(sink: VideoSink) = throw IllegalStateException("Cannot add a sink.")
+        override fun removeSink(sink: VideoSink) {}
     }
 
     @Test

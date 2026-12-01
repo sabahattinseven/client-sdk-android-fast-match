@@ -334,13 +334,13 @@ internal suspend fun Room.startPreconnectAudioJob(
     }
 
     // Clear the preconnect audio buffer after the timeout to free memory.
-    roomScope.launch {
+    jobs += roomScope.launch {
         delay(TIMEOUT)
         preconnectAudioBuffer.clear()
     }
 
     val sentIdentities = mutableSetOf<Participant.Identity>()
-    roomScope.launch {
+    jobs += roomScope.launch {
         suspend fun handleSendIfNeeded(participant: Participant) {
             coroutineScope inner@{
                 engine::connectionState.flow
@@ -405,6 +405,7 @@ internal suspend fun Room.startPreconnectAudioJob(
             return@cancelPrerecord
         }
         jobs.forEach { it.cancel() }
+        stopRecording()
         preconnectAudioBuffer.clear()
     }
 }

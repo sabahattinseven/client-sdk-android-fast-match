@@ -25,6 +25,7 @@ import com.vdurmont.semver4j.Semver
 import io.livekit.android.ConnectOptions
 import io.livekit.android.RoomOptions
 import io.livekit.android.audio.AudioRecorderGate
+import io.livekit.android.coroutines.reportContainedFailure
 import io.livekit.android.dagger.InjectionNames
 import io.livekit.android.e2ee.DataPacketCryptorManager
 import io.livekit.android.e2ee.E2EEManager
@@ -1796,7 +1797,13 @@ internal constructor(
                 // else; a late Leave from the session it is leaving must not disconnect them.
                 if (close()) {
                     val disconnectReason = leave.reason.convert()
-                    listener?.onEngineDisconnected(disconnectReason)
+                    // The session is closed either way. A failed report must not reach whatever
+                    // delivered the Leave: the signal collector, or OkHttp's reader thread.
+                    try {
+                        listener?.onEngineDisconnected(disconnectReason)
+                    } catch (e: Exception) {
+                        reportContainedFailure("RTCEngine.onLeave", e) { "Failed to report the server's Leave." }
+                    }
                 }
             }
         }

@@ -21,6 +21,8 @@ import com.google.protobuf.InvalidProtocolBufferException
 import com.vdurmont.semver4j.Semver
 import io.livekit.android.ConnectOptions
 import io.livekit.android.RoomOptions
+import io.livekit.android.coroutines.closeableSdkCoroutineScope
+import io.livekit.android.coroutines.reportContainedFailure
 import io.livekit.android.dagger.InjectionNames
 import io.livekit.android.room.participant.ParticipantTrackPermission
 import io.livekit.android.room.track.Track
@@ -34,11 +36,14 @@ import io.livekit.android.util.toWebsocketUrl
 import io.livekit.android.util.withDeadline
 import io.livekit.android.webrtc.toProtoSessionDescription
 import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -171,6 +176,9 @@ constructor(
         options: ConnectOptions,
         roomOptions: RoomOptions,
     ): ConnectResult {
+        // A caller that is already cancelled, such as a reconnect job whose session has closed,
+        // must not close the connection in use either: it may belong to the next session.
+        currentCoroutineContext().ensureActive()
         // Clean up any pre-existing connection.
         close(reason = "Starting new connection", shouldClearQueuedRequests = false)
 
@@ -179,7 +187,7 @@ constructor(
 
         LKLog.i { "connecting to $wsUrlString" }
 
-        coroutineScope = CloseableCoroutineScope(SupervisorJob() + ioDispatcher)
+        coroutineScope = closeableSdkCoroutineScope("SignalClient", ioDispatcher)
         lastUrl = wsUrlString
         lastOptions = options
         lastRoomOptions = roomOptions
@@ -272,14 +280,32 @@ constructor(
         }
         synchronized(responseFlowJobLock) {
             if (responseFlowJob == null) {
-                responseFlowJob = coroutineScope.launch {
+                responseFlowJob = coroutineScope.launch(CoroutineName(RESPONSES_SITE)) {
                     responseFlow.collect { (ws, response) ->
                         responseFlow.resetReplayCache()
-                        handleSignalResponseImpl(ws, response)
+                        // Nothing else reads the socket: a message that cannot be handled is
+                        // dropped, or the session would stall. Only this collector's own
+                        // cancellation ends it.
+                        try {
+                            handleSignalResponseImpl(ws, response)
+                        } catch (e: CancellationException) {
+                            currentCoroutineContext().ensureActive()
+                            dropResponse(response, e)
+                        } catch (e: Exception) {
+                            dropResponse(response, e)
+                        }
                     }
                 }
             }
         }
+    }
+
+    private fun dropResponse(response: LivekitRtc.SignalResponse, e: Exception) {
+        reportContainedFailure(RESPONSES_SITE, e) { "Failed to handle signal response ${response.messageCase}, dropping it." }
+    }
+
+    private fun dropRequest(request: LivekitRtc.SignalRequest, e: Exception) {
+        reportContainedFailure(REQUESTS_SITE, e) { "Failed to send signal request ${request.messageCase}, dropping it." }
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -289,10 +315,18 @@ constructor(
         }
         synchronized(requestFlowJobLock) {
             if (requestFlowJob == null) {
-                requestFlowJob = coroutineScope.launch {
+                requestFlowJob = coroutineScope.launch(CoroutineName(REQUESTS_SITE)) {
                     requestFlow.collect {
                         requestFlow.resetReplayCache()
-                        sendRequestImpl(it)
+                        // One request that cannot be sent must not stop the ones queued after it.
+                        try {
+                            sendRequestImpl(it)
+                        } catch (e: CancellationException) {
+                            currentCoroutineContext().ensureActive()
+                            dropRequest(it, e)
+                        } catch (e: Exception) {
+                            dropRequest(it, e)
+                        }
                     }
                 }
             }
@@ -1026,6 +1060,12 @@ constructor(
         const val SD_TYPE_PRANSWER = "pranswer"
         const val SD_TYPE_ROLLBACK = "rollback"
         const val SDK_TYPE = "android"
+
+        /** The response collector: its coroutine's name, and the site its dropped messages are reported under. */
+        private const val RESPONSES_SITE = "SignalClient.responses"
+
+        /** The request collector: its coroutine's name, and the site its dropped requests are reported under. */
+        private const val REQUESTS_SITE = "SignalClient.requests"
 
         private val skipQueueTypes = listOf(
             LivekitRtc.SignalRequest.MessageCase.SYNC_STATE,

@@ -19,6 +19,7 @@ package io.livekit.android.test
 import com.google.common.util.concurrent.MoreExecutors
 import io.livekit.android.test.coroutines.TestCoroutineRule
 import io.livekit.android.test.util.LoggingRule
+import io.livekit.android.test.util.SdkCoroutineFailureRule
 import io.livekit.android.test.util.UncaughtExceptionRule
 import io.livekit.android.webrtc.peerconnection.overrideExecutorAndDispatcher
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -37,6 +38,14 @@ abstract class BaseTest {
      */
     @get:Rule(order = Int.MIN_VALUE)
     val uncaughtRule = UncaughtExceptionRule()
+
+    /**
+     * Fails the test when an SDK coroutine failed, or the SDK dropped work it could not do, while it
+     * runs: the SDK only logs those. Right inside [uncaughtRule], so the other rules and `@After`
+     * methods run inside it.
+     */
+    @get:Rule(order = Int.MIN_VALUE + 1)
+    val sdkFailures = SdkCoroutineFailureRule()
 
     // Uncomment to enable logging in tests.
     @get:Rule

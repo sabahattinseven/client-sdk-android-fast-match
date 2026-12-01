@@ -1,5 +1,5 @@
 /*
- * Copyright 2023-2025 LiveKit, Inc.
+ * Copyright 2023-2026 LiveKit, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -17,6 +17,7 @@
 package io.livekit.android.webrtc.peerconnection
 
 import androidx.annotation.VisibleForTesting
+import io.livekit.android.coroutines.reportContainedFailure
 import io.livekit.android.webrtc.PeerConnectionFactoryManager
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -66,6 +67,9 @@ fun overrideExecutorAndDispatcher(executorService: ExecutorService, dispatcher: 
  * is generally not thread safe, so all actions relating to
  * peer connection objects should go through the RTC thread.
  *
+ * Fire-and-forget: nobody waits for [action], so an exception it throws is logged here, also when
+ * it runs inline on the RTC thread.
+ *
  * @suppress
  */
 internal fun <T> executeOnRTCThread(token: RTCThreadToken, action: () -> T) {
@@ -73,16 +77,24 @@ internal fun <T> executeOnRTCThread(token: RTCThreadToken, action: () -> T) {
         return
     }
     if (Thread.currentThread().name.startsWith(RTC_EXECUTOR_THREADNAME_PREFIX)) {
-        action()
+        runRTCTask(action)
     } else {
         executor.submit(
             {
                 if (token.isDisposed) {
                     return@submit
                 }
-                action()
+                runRTCTask(action)
             },
         )
+    }
+}
+
+private fun runRTCTask(action: () -> Any?) {
+    try {
+        action()
+    } catch (e: Exception) {
+        reportContainedFailure("RTCThread", e) { "RTC thread task failed" }
     }
 }
 

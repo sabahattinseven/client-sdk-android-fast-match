@@ -29,6 +29,7 @@ import io.livekit.android.audio.AudioProcessingController
 import io.livekit.android.audio.AudioRecordSamplesDispatcher
 import io.livekit.android.audio.AudioRecorderGate
 import io.livekit.android.audio.MixerAudioBufferCallback
+import io.livekit.android.coroutines.sdkCoroutineScope
 import io.livekit.android.dagger.InjectionNames
 import io.livekit.android.room.participant.LocalParticipant
 import io.livekit.android.util.FlowObservable
@@ -37,8 +38,6 @@ import io.livekit.android.util.flow
 import io.livekit.android.util.flowDelegate
 import io.livekit.android.webrtc.peerconnection.RTCThreadToken
 import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
@@ -79,7 +78,7 @@ constructor(
     /**
      * To only be used for flow delegate scoping, and should not be cancelled.
      **/
-    private val delegateScope = CoroutineScope(dispatcher + SupervisorJob())
+    private val delegateScope = sdkCoroutineScope("LocalAudioTrack", dispatcher)
 
     internal var transceiver: RtpTransceiver? = null
     internal val sender: RtpSender?

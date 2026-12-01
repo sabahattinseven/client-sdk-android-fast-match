@@ -386,6 +386,36 @@ class LocalParticipantMockE2ETest : MockE2ETest() {
         assertEquals(2, getPublisherPeerConnection().transceivers.size)
     }
 
+    /**
+     * A disconnect aborts a backup codec's AddTrack that is still pending. The backup publish runs
+     * on the participant's scope; its failure must end there, not in the app's uncaught exception
+     * handler.
+     */
+    @Test
+    fun abortedBackupCodecPublishDoesNotCrash() = runTest {
+        room.videoTrackPublishDefaults = room.videoTrackPublishDefaults.copy(
+            videoCodec = VideoCodec.VP9.codecName,
+            scalabilityMode = "L3T3",
+            backupCodec = BackupVideoCodec(codec = VideoCodec.VP8.codecName),
+        )
+        connect()
+        val videoTrack = createLocalTrack()
+        room.localParticipant.publishVideoTrack(videoTrack)
+        // Leave the backup codec's AddTrack (the only one that carries the publication's sid) unanswered.
+        var swallowedBackupAddTrack = false
+        wsFactory.registerSignalRequestHandler { request ->
+            val isBackupAddTrack = request.hasAddTrack() && request.addTrack.sid.isNotEmpty()
+            swallowedBackupAddTrack = swallowedBackupAddTrack || isBackupAddTrack
+            isBackupAddTrack
+        }
+        receiveSubscribedQualityUpdate(room.localParticipant.videoTrackPublications.first().first.sid)
+        assertTrue(swallowedBackupAddTrack)
+
+        room.disconnect()
+
+        assertEquals(Room.State.DISCONNECTED, room.state)
+    }
+
     @Test
     fun disposeDisposesVideoSource() {
         val source = mock(VideoSource::class.java)

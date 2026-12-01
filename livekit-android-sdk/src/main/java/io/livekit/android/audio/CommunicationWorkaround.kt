@@ -1,5 +1,5 @@
 /*
- * Copyright 2024-2025 LiveKit, Inc.
+ * Copyright 2024-2026 LiveKit, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -25,8 +25,8 @@ import android.media.AudioManager
 import android.media.AudioTrack
 import android.os.Build
 import androidx.annotation.RequiresApi
+import io.livekit.android.coroutines.closeableSdkCoroutineScope
 import io.livekit.android.dagger.InjectionNames
-import io.livekit.android.util.CloseableCoroutineScope
 import io.livekit.android.util.LKLog
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -90,7 +90,7 @@ constructor(
     private val dispatcher: CoroutineDispatcher,
 ) : CommunicationWorkaround {
 
-    private val coroutineScope = CloseableCoroutineScope(dispatcher)
+    private val coroutineScope = closeableSdkCoroutineScope("CommunicationWorkaround", dispatcher)
     private val started = MutableStateFlow(false)
     private val playoutStopped = MutableStateFlow(true)
 

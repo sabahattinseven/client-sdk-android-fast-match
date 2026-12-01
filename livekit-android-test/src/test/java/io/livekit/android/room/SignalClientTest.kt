@@ -28,6 +28,7 @@ import io.livekit.android.test.mock.TestData.RECONNECT
 import io.livekit.android.test.mock.TestData.ROOM_UPDATE
 import io.livekit.android.test.util.toPBByteString
 import io.livekit.android.util.toOkioByteString
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -35,6 +36,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.yield
 import kotlinx.serialization.json.Json
 import livekit.LivekitModels
@@ -103,6 +105,16 @@ class SignalClientTest : BaseTest() {
     private fun connectWebsocketAndJoin() {
         client.onOpen(wsFactory.ws, createOpenResponse(wsFactory.request))
         client.onMessage(wsFactory.ws, JOIN.toOkioByteString())
+    }
+
+    /**
+     * Joins, then starts handling responses, as the engine does once it has applied the join.
+     */
+    private suspend fun TestScope.joinAndStartResponses() {
+        val job = async { client.join(EXAMPLE_URL, "") }
+        connectWebsocketAndJoin()
+        job.await()
+        client.onReadyForResponses()
     }
 
     @Test
@@ -527,6 +539,151 @@ class SignalClientTest : BaseTest() {
         }
     }
 
+    /**
+     * Nothing else reads the socket: a message that cannot be handled is dropped, and the ones after
+     * it are still handled.
+     */
+    @Test
+    fun undecodableTrickleDoesNotStopResponseHandling() = runTest {
+        sdkFailures.expect(RESPONSES_SITE)
+        joinAndStartResponses()
+        val trickleWithoutLineIndex = with(LivekitRtc.SignalResponse.newBuilder()) {
+            trickle = with(LivekitRtc.TrickleRequest.newBuilder()) {
+                candidateInit = "{\"candidate\":\"x\"}"
+                target = LivekitRtc.SignalTarget.SUBSCRIBER
+                build()
+            }
+            build()
+        }
+
+        client.onMessage(wsFactory.ws, trickleWithoutLineIndex.toOkioByteString())
+        client.onMessage(wsFactory.ws, ROOM_UPDATE.toOkioByteString())
+
+        Mockito.verify(listener, never()).onTrickle(any(), any())
+        Mockito.verify(listener).onRoomUpdate(any())
+    }
+
+    @Test
+    fun throwingListenerDoesNotStopResponseHandling() = runTest {
+        sdkFailures.expect(RESPONSES_SITE)
+        joinAndStartResponses()
+        Mockito.doThrow(IllegalStateException("MediaStreamTrack has been disposed."))
+            .`when`(listener).onServerOffer(any(), any())
+
+        client.onMessage(wsFactory.ws, OFFER.toOkioByteString())
+        client.onMessage(wsFactory.ws, ROOM_UPDATE.toOkioByteString())
+
+        Mockito.verify(listener).onRoomUpdate(any())
+    }
+
+    @Test
+    fun invalidSdpTypeDoesNotStopResponseHandling() = runTest {
+        sdkFailures.expect(RESPONSES_SITE)
+        joinAndStartResponses()
+        val bogusOffer = with(OFFER.toBuilder()) {
+            offer = offer.toBuilder().setType("bogus").build()
+            build()
+        }
+
+        client.onMessage(wsFactory.ws, bogusOffer.toOkioByteString())
+        client.onMessage(wsFactory.ws, ROOM_UPDATE.toOkioByteString())
+
+        Mockito.verify(listener, never()).onServerOffer(any(), any())
+        Mockito.verify(listener).onRoomUpdate(any())
+    }
+
+    /**
+     * A CancellationException thrown by listener code is not the collector's own cancellation, and
+     * must not end it as one: that would stop all response handling without a trace.
+     */
+    @Test
+    fun strayCancellationExceptionDoesNotStopResponseHandling() = runTest {
+        sdkFailures.expect(RESPONSES_SITE)
+        joinAndStartResponses()
+        Mockito.doThrow(CancellationException("stray"))
+            .doNothing()
+            .`when`(listener).onRoomUpdate(any())
+
+        client.onMessage(wsFactory.ws, ROOM_UPDATE.toOkioByteString())
+        client.onMessage(wsFactory.ws, ROOM_UPDATE.toOkioByteString())
+
+        Mockito.verify(listener, times(2)).onRoomUpdate(any())
+    }
+
+    @Test
+    fun closedClientHandlesNoMoreResponses() = runTest {
+        joinAndStartResponses()
+        val socket = wsFactory.ws
+
+        client.close()
+        client.onMessage(socket, ROOM_UPDATE.toOkioByteString())
+
+        Mockito.verify(listener, never()).onRoomUpdate(any())
+    }
+
+    @Test
+    fun failedRequestDoesNotStopTheRequestQueue() = runTest {
+        sdkFailures.expect(REQUESTS_SITE)
+        val job = async { client.join(EXAMPLE_URL, "") }
+        connectWebsocketAndJoin()
+        job.await()
+        var failNext = true
+        wsFactory.registerSignalRequestHandler { request ->
+            if (request.hasMute() && failNext) {
+                failNext = false
+                throw IllegalStateException("send failed")
+            }
+            false
+        }
+
+        client.sendMuteTrack("sid", true)
+        client.sendMuteTrack("sid", false)
+
+        val mutes = wsFactory.ws.sentSignalRequests().filter { it.hasMute() }
+        assertEquals(listOf(true, false), mutes.map { it.mute.muted })
+    }
+
+    /**
+     * A caller that is already cancelled, such as a reconnect job its session's close() cancelled,
+     * must leave the connection in use alone: it may belong to the next session by now.
+     */
+    @Test
+    fun cancelledReconnectDoesNotCloseTheConnectionInUse() = runTest {
+        val joinJob = async { client.join(EXAMPLE_URL, "") }
+        connectWebsocketAndJoin()
+        joinJob.await()
+        val socket = wsFactory.ws
+
+        val cancelled = launch {
+            coroutineContext.job.cancel()
+            client.reconnect(EXAMPLE_URL, "", "participant_sid")
+        }
+        cancelled.join()
+
+        assertFalse("a cancelled caller closed the socket in use", socket.isClosed)
+        assertTrue(client.isConnected)
+        assertEquals(1, wsFactory.createdWebSocketCount)
+        Mockito.verify(listener, never()).onClose(any(), any())
+    }
+
+    @Test
+    fun cancelledJoinDoesNotCloseTheConnectionInUse() = runTest {
+        val joinJob = async { client.join(EXAMPLE_URL, "") }
+        connectWebsocketAndJoin()
+        joinJob.await()
+        val socket = wsFactory.ws
+
+        val cancelled = launch {
+            coroutineContext.job.cancel()
+            client.join(EXAMPLE_URL, "")
+        }
+        cancelled.join()
+
+        assertFalse("a cancelled caller closed the socket in use", socket.isClosed)
+        assertTrue(client.isConnected)
+        assertEquals(1, wsFactory.createdWebSocketCount)
+    }
+
     @Test
     fun joinCancelledBeforeItStartsOpensNoSocket() = runTest {
         val job = launch {
@@ -585,5 +742,8 @@ class SignalClientTest : BaseTest() {
     }
 
     // mock data
-    companion object
+    companion object {
+        private const val RESPONSES_SITE = "SignalClient.responses"
+        private const val REQUESTS_SITE = "SignalClient.requests"
+    }
 }

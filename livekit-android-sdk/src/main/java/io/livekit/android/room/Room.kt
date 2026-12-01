@@ -37,6 +37,7 @@ import io.livekit.android.audio.AudioSwitchHandler
 import io.livekit.android.audio.AuthedAudioProcessingController
 import io.livekit.android.audio.CommunicationWorkaround
 import io.livekit.android.audio.startPreconnectAudioJob
+import io.livekit.android.coroutines.sdkCoroutineScope
 import io.livekit.android.dagger.InjectionNames
 import io.livekit.android.e2ee.E2EEManager
 import io.livekit.android.e2ee.E2EEOptions
@@ -89,7 +90,6 @@ import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
@@ -565,7 +565,7 @@ constructor(
             state = State.CONNECTING
             connectOptions = options
 
-            coroutineScope = CoroutineScope(defaultDispatcher + SupervisorJob())
+            coroutineScope = sdkCoroutineScope("Room", defaultDispatcher)
 
             roomOptions = getCurrentRoomOptions()
 

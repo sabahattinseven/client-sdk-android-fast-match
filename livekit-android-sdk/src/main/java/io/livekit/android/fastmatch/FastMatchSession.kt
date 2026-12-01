@@ -22,6 +22,8 @@ import io.livekit.android.ConnectOptions
 import io.livekit.android.LiveKit
 import io.livekit.android.LiveKitOverrides
 import io.livekit.android.RoomOptions
+import io.livekit.android.coroutines.reportContainedFailure
+import io.livekit.android.coroutines.sdkCoroutineScope
 import io.livekit.android.events.RoomEvent
 import io.livekit.android.events.collect
 import io.livekit.android.room.Room
@@ -40,10 +42,8 @@ import io.livekit.android.util.LKLog
 import io.livekit.android.util.rethrowIfCancellationSignal
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.BufferOverflow
@@ -128,9 +128,12 @@ class FastMatchSession internal constructor(
         }
 
         private const val CHAT_TOPIC = "chat"
+
+        /** The room event collector's containment site. */
+        private const val EVENTS_SITE = "FastMatchSession.events"
     }
 
-    private val sessionScope = CoroutineScope(coroutineDispatcher + SupervisorJob())
+    private val sessionScope = sdkCoroutineScope("FastMatchSession", coroutineDispatcher)
 
     private val stateFlow = MutableStateFlow(FastMatchState.IDLE)
 
@@ -183,7 +186,17 @@ class FastMatchSession internal constructor(
     init {
         room.keepLocalMediaOnDisconnect = true
         sessionScope.launch {
-            room.events.collect { event -> handleRoomEvent(event) }
+            // One event that cannot be handled must not leave the session deaf to the ones after it.
+            room.events.collect { event ->
+                try {
+                    handleRoomEvent(event)
+                } catch (e: CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    reportContainedFailure(EVENTS_SITE, e) { "Failed to handle room event $event" }
+                } catch (e: Exception) {
+                    reportContainedFailure(EVENTS_SITE, e) { "Failed to handle room event $event" }
+                }
+            }
         }
     }
 

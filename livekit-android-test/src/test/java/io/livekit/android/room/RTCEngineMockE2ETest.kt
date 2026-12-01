@@ -19,6 +19,7 @@ package io.livekit.android.room
 import com.google.protobuf.ByteString
 import io.livekit.android.ConnectOptions
 import io.livekit.android.RoomOptions
+import io.livekit.android.events.DisconnectReason
 import io.livekit.android.events.RoomEvent
 import io.livekit.android.room.track.TrackException
 import io.livekit.android.test.MockE2ETest
@@ -55,6 +56,7 @@ import org.junit.Assert
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -222,6 +224,34 @@ class RTCEngineMockE2ETest : MockE2ETest() {
         advanceUntilIdle()
 
         assertTrue(collector.stopCollecting().none { it is RoomEvent.Disconnected })
+    }
+
+    /**
+     * A server Leave closes the session, then reports it. A report that fails must not escape to
+     * whatever delivered the Leave: the signal collector, or OkHttp's reader thread for a Leave that
+     * arrives before the join completed.
+     */
+    @Test
+    fun failedReportOfAServerLeaveIsContained() = runTest {
+        connect()
+        val failure = IllegalStateException("Disconnect report failed")
+        rtcEngine.listener = object : RTCEngine.Listener by room {
+            override fun onEngineDisconnected(reason: DisconnectReason) {
+                throw failure
+            }
+        }
+        sdkFailures.expect("RTCEngine.onLeave")
+
+        rtcEngine.onLeave(
+            with(LivekitRtc.LeaveRequest.newBuilder()) {
+                action = LivekitRtc.LeaveRequest.Action.DISCONNECT
+                reason = LivekitModels.DisconnectReason.SERVER_SHUTDOWN
+                build()
+            },
+        )
+
+        assertTrue(rtcEngine.isClosed)
+        assertSame(failure, sdkFailures.failures.single().second)
     }
 
     @Test
@@ -700,6 +730,8 @@ class RTCEngineMockE2ETest : MockE2ETest() {
         // Released without a state change reaching its manager first.
         pubDataChannel.unregisterObserver()
         pubDataChannel.dispose()
+        // Released behind its manager's back, so the teardown's own release of it fails, on the RTC thread.
+        sdkFailures.expect("RTCThread")
 
         val resendResult = rtcEngine.resendReliableMessagesForResume(0)
 
@@ -714,6 +746,8 @@ class RTCEngineMockE2ETest : MockE2ETest() {
     fun syncStateLeavesOutADataChannelReleasedUnderneathIt() = runTest {
         connect()
         (getPublisherPeerConnection().dataChannels[RTCEngine.RELIABLE_DATA_CHANNEL_LABEL] as MockDataChannel).dispose()
+        // Released behind its manager's back, so the teardown's own release of it fails, on the RTC thread.
+        sdkFailures.expect("RTCThread")
 
         rtcEngine.sendSyncState(LivekitRtc.UpdateSubscription.getDefaultInstance(), emptyList())
 

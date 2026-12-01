@@ -23,6 +23,7 @@ import androidx.annotation.VisibleForTesting
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
+import io.livekit.android.coroutines.sdkCoroutineScope
 import io.livekit.android.dagger.InjectionNames
 import io.livekit.android.room.util.MediaConstraintKeys
 import io.livekit.android.room.util.createOffer
@@ -47,7 +48,6 @@ import io.livekit.android.webrtc.peerconnection.executeBlockingOnRTCThread
 import io.livekit.android.webrtc.peerconnection.launchBlockingOnRTCThread
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
@@ -91,7 +91,7 @@ constructor(
     private val sdpFactory: SdpFactory,
     private val rtcThreadToken: RTCThreadToken,
 ) {
-    private val coroutineScope = CoroutineScope(ioDispatcher + SupervisorJob())
+    private val coroutineScope = sdkCoroutineScope("PeerConnectionTransport", ioDispatcher)
 
     @VisibleForTesting
     internal val peerConnection: PeerConnection = executeBlockingOnRTCThread(rtcThreadToken) {

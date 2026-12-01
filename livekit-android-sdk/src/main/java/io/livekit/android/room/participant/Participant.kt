@@ -17,6 +17,7 @@
 package io.livekit.android.room.participant
 
 import androidx.annotation.VisibleForTesting
+import io.livekit.android.coroutines.sdkCoroutineScope
 import io.livekit.android.dagger.InjectionNames
 import io.livekit.android.events.BroadcastEventBus
 import io.livekit.android.events.ParticipantEvent
@@ -37,7 +38,6 @@ import io.livekit.android.util.flowDelegate
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
@@ -74,7 +74,7 @@ open class Participant(
     protected var scope: CoroutineScope = createScope()
         private set
 
-    private fun createScope() = CoroutineScope(coroutineDispatcher + SupervisorJob())
+    private fun createScope() = sdkCoroutineScope("Participant", coroutineDispatcher)
 
     protected val eventBus = BroadcastEventBus<ParticipantEvent>()
     val events = eventBus.readOnly()

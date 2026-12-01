@@ -1466,59 +1466,70 @@ internal constructor(
         )
 
         scope.launch {
-            val transceiver = engine.createSenderTransceiver(track.rtcTrack, transceiverInit)?.transceiver
-            if (transceiver == null) {
-                LKLog.w { "couldn't create new transceiver! $codec" }
+            // A closing session, or one rebuilding its publisher, gets the codec with the next publish.
+            if (!engine.isPublishable) {
+                LKLog.d { "not publishing $codec for track ${track.sid}: not connected" }
                 return@launch
             }
-            simulcastTrack.transceiver = transceiver
-            val trackRequest = AddTrackRequest.newBuilder().apply {
-                sid = existingPublication.sid
-                muted = !track.enabled
-                source = existingPublication.source.toProto()
-                addSimulcastCodecs(
-                    with(SimulcastCodec.newBuilder()) {
-                        this@with.codec = codec.codecName
-                        this@with.cid = transceiver.sender.id()
-                        build()
-                    },
-                )
-                addAllLayers(
-                    EncodingUtils.videoLayersFromEncodings(
-                        track.dimensions.width,
-                        track.dimensions.height,
-                        newEncodings,
-                        isSVCCodec(codec.codecName),
-                    ),
-                )
+            val cid = simulcastTrack.rtcTrackId ?: run {
+                LKLog.w { "couldn't publish $codec for track ${track.sid}: the track has no id" }
+                return@launch
             }
-            val negotiateJob = launch {
-                transceiver.sortVideoCodecPreferences(newOptions.videoCodec, capabilitiesGetter)
-                simulcastTrack.sender = transceiver.sender
-
-                // The backup codec has its own sender, so it needs the same degradation
-                // preference as the primary applied explicitly. Resolve the source the same
-                // way the primary publish did, rather than reading it back off the
-                // publication, so the two encoders can't disagree.
-                transceiver.applyDegradationPreference(
-                    newOptions.degradationPreference,
-                    resolveVideoTrackSource(track, newOptions),
-                )
-
-                engine.negotiatePublisher()
-            }
-            val publishJob = async {
-                engine.addTrack(
-                    cid = simulcastTrack.rtcTrack.id(),
-                    name = existingPublication.name,
-                    kind = existingPublication.kind.toProto(),
-                    stream = options.stream,
-                    builder = trackRequest,
-                )
-            }
-            negotiateJob.join()
             try {
-                val trackInfo = publishJob.await()
+                val transceiver = engine.createSenderTransceiver(track.rtcTrack, transceiverInit)?.transceiver
+                if (transceiver == null) {
+                    LKLog.w { "couldn't create new transceiver! $codec" }
+                    return@launch
+                }
+                simulcastTrack.transceiver = transceiver
+                val trackRequest = AddTrackRequest.newBuilder().apply {
+                    sid = existingPublication.sid
+                    muted = !track.enabled
+                    source = existingPublication.source.toProto()
+                    addSimulcastCodecs(
+                        with(SimulcastCodec.newBuilder()) {
+                            this@with.codec = codec.codecName
+                            this@with.cid = transceiver.sender.id()
+                            build()
+                        },
+                    )
+                    addAllLayers(
+                        EncodingUtils.videoLayersFromEncodings(
+                            track.dimensions.width,
+                            track.dimensions.height,
+                            newEncodings,
+                            isSVCCodec(codec.codecName),
+                        ),
+                    )
+                }
+                // Structured, so that a failure of either half surfaces here as one exception: a
+                // failed child of a plain launch fails the launch even when its await() is caught.
+                val trackInfo = coroutineScope {
+                    // addTrack installs its waiter and sends the request before its first suspension.
+                    val publishJob = async(start = CoroutineStart.UNDISPATCHED) {
+                        engine.addTrack(
+                            cid = cid,
+                            name = existingPublication.name,
+                            kind = existingPublication.kind.toProto(),
+                            stream = options.stream,
+                            builder = trackRequest,
+                        )
+                    }
+                    transceiver.sortVideoCodecPreferences(newOptions.videoCodec, capabilitiesGetter)
+                    simulcastTrack.sender = transceiver.sender
+
+                    // The backup codec has its own sender, so it needs the same degradation
+                    // preference as the primary applied explicitly. Resolve the source the same
+                    // way the primary publish did, rather than reading it back off the
+                    // publication, so the two encoders can't disagree.
+                    transceiver.applyDegradationPreference(
+                        newOptions.degradationPreference,
+                        resolveVideoTrackSource(track, newOptions),
+                    )
+
+                    engine.negotiatePublisher()
+                    publishJob.await()
+                }
                 LKLog.d { "published $codec for track ${track.sid}, $trackInfo" }
             } catch (e: Exception) {
                 e.rethrowIfCancellationSignal()
