@@ -19,30 +19,26 @@ package io.livekit.android.room.participant
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
+import io.livekit.android.coroutines.closeableSdkCoroutineScope
 import io.livekit.android.dagger.InjectionNames
 import io.livekit.android.events.ParticipantEvent
 import io.livekit.android.events.RoomEvent
 import io.livekit.android.room.SignalClient
-import io.livekit.android.room.track.KIND_AUDIO
-import io.livekit.android.room.track.KIND_VIDEO
 import io.livekit.android.room.track.RemoteAudioTrack
 import io.livekit.android.room.track.RemoteTrackPublication
 import io.livekit.android.room.track.RemoteVideoTrack
 import io.livekit.android.room.track.Track
 import io.livekit.android.room.track.TrackException
-import io.livekit.android.util.CloseableCoroutineScope
 import io.livekit.android.util.LKLog
 import io.livekit.android.webrtc.RTCStatsGetter
 import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import livekit.LivekitModels
 import livekit.LivekitRtc
-import livekit.org.webrtc.AudioTrack
 import livekit.org.webrtc.MediaStreamTrack
 import livekit.org.webrtc.RtpReceiver
-import livekit.org.webrtc.VideoTrack
 import javax.inject.Named
 
 /**
@@ -92,7 +88,29 @@ class RemoteParticipant(
             info: LivekitModels.ParticipantInfo,
         ): RemoteParticipant
     }
-    private val coroutineScope = CloseableCoroutineScope(defaultDispatcher + SupervisorJob())
+
+    /** Media retries and permission events; closed once the participant has left the room. */
+    private val coroutineScope = closeableSdkCoroutineScope("RemoteParticipant", defaultDispatcher)
+
+    @Volatile
+    private var removedFromRoom = false
+
+    /**
+     * The room's collector of this participant's events, cancelled by the room once the participant
+     * has left.
+     */
+    @Volatile
+    internal var roomEventsJob: Job? = null
+
+    /**
+     * Ends the work this participant does for the room once it has left: pending media retries, and
+     * the events they and permission updates would post. The room calls it before unpublishing the
+     * participant's tracks, so that a pending retry cannot attach one afterwards.
+     */
+    internal fun onRemovedFromRoom() {
+        removedFromRoom = true
+        coroutineScope.close()
+    }
 
     /**
      * Get a track publication with the corresponding sid.
@@ -153,6 +171,9 @@ class RemoteParticipant(
         autoManageVideo: Boolean = false,
         triesLeft: Int = MEDIA_TRACK_MAX_RETRIES,
     ) {
+        if (removedFromRoom) {
+            return
+        }
         val publication = getTrackPublication(sid)
 
         // We may receive subscribed tracks before publications come in. Retry until then.
@@ -162,8 +183,7 @@ class RemoteParticipant(
                 val exception = TrackException.InvalidTrackStateException(message)
                 LKLog.e { "remote participant ${this.sid} --- $message" }
 
-                internalListener?.onTrackSubscriptionFailed(sid, exception, this)
-                eventBus.postEvent(ParticipantEvent.TrackSubscriptionFailed(this, sid, exception), scope)
+                reportSubscriptionFailure(sid, exception)
             } else {
                 coroutineScope.launch {
                     // Progressive backoff: media commonly beats the publication
@@ -171,6 +191,12 @@ class RemoteParticipant(
                     // retries keep time-to-first-frame low.
                     val attempt = MEDIA_TRACK_MAX_RETRIES - triesLeft
                     delay(MEDIA_TRACK_RETRY_DELAYS_MS.getOrElse(attempt) { MEDIA_TRACK_MAX_RETRY_DELAY_MS })
+                    // Disposed means the subscriber connection that delivered it has closed. A plain
+                    // field read with no native call: off the RTC thread only a hint, enough to skip.
+                    if (mediaTrack.isDisposed) {
+                        LKLog.d { "remote participant ${this@RemoteParticipant.sid} --- dropping track $sid, its connection closed" }
+                        return@launch
+                    }
                     addSubscribedMediaTrack(mediaTrack, sid, statsGetter, receiver = receiver, autoManageVideo, triesLeft - 1)
                 }
             }
@@ -181,16 +207,23 @@ class RemoteParticipant(
             return
         }
 
-        val track: Track = when (val kind = mediaTrack.kind()) {
-            KIND_AUDIO -> audioTrackFactory.create(rtcTrack = mediaTrack as AudioTrack, name = "", receiver = receiver)
-            KIND_VIDEO -> videoTrackFactory.create(
-                rtcTrack = mediaTrack as VideoTrack,
+        // The wrapper class tells the kind (libwebrtc creates an AudioTrack or a VideoTrack for each
+        // remote track), so no native call is needed here, which may run off the RTC thread.
+        val track: Track = when (mediaTrack) {
+            is livekit.org.webrtc.AudioTrack -> audioTrackFactory.create(rtcTrack = mediaTrack, name = "", receiver = receiver)
+            is livekit.org.webrtc.VideoTrack -> videoTrackFactory.create(
+                rtcTrack = mediaTrack,
                 name = "",
                 autoManageVideo = autoManageVideo,
                 receiver = receiver,
             )
 
-            else -> throw TrackException.InvalidTrackTypeException("invalid track type: $kind")
+            else -> {
+                val exception = TrackException.InvalidTrackTypeException("invalid track type: ${mediaTrack.javaClass.name}")
+                LKLog.e { "remote participant ${this.sid} --- ${exception.message}" }
+                reportSubscriptionFailure(sid, exception)
+                return
+            }
         }
 
         track.statsGetter = statsGetter
@@ -207,6 +240,11 @@ class RemoteParticipant(
 
         internalListener?.onTrackSubscribed(track, publication, this)
         eventBus.postEvent(ParticipantEvent.TrackSubscribed(this, track, publication), scope)
+    }
+
+    private fun reportSubscriptionFailure(trackSid: String, exception: TrackException) {
+        internalListener?.onTrackSubscriptionFailed(trackSid, exception, this)
+        eventBus.postEvent(ParticipantEvent.TrackSubscriptionFailed(this, trackSid, exception), scope)
     }
 
     fun unpublishTrack(trackSid: String, sendUnpublish: Boolean = false) {

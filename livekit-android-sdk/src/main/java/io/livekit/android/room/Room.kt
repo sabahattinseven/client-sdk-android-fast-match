@@ -428,8 +428,21 @@ constructor(
         internalListener = this@Room
     }
 
+    /** Written only under the room's monitor (`synchronized(this)`), see [remoteParticipants]. */
     private var mutableRemoteParticipants by flowDelegate(emptyMap<Participant.Identity, RemoteParticipant>())
 
+    /**
+     * The remote participants in the room, by identity.
+     *
+     * Observable as a flow: `room::remoteParticipants.flow`. The room replaces this map while it
+     * holds its own monitor, which orders participants joining and leaving. A collector that does not
+     * dispatch, such as one on [kotlinx.coroutines.Dispatchers.Unconfined], runs inline inside that
+     * update, on the thread that applies it and under that monitor. Such a collector must return
+     * promptly: it must not block, and must not call [disconnect] or [release] synchronously. SDK
+     * work that needs the monitor waits for it meanwhile, and a teardown may in turn wait for that
+     * work. Collect on a dispatching dispatcher, such as [kotlinx.coroutines.Dispatchers.Main], or hand
+     * the work off with `launch`.
+     */
     @FlowObservable
     @get:FlowObservable
     val remoteParticipants: Map<Participant.Identity, RemoteParticipant>
@@ -561,6 +574,7 @@ constructor(
                 coroutineScope.cancel()
                 job.join()
             }
+            clearLeftoverRemoteParticipants()
 
             state = State.CONNECTING
             connectOptions = options
@@ -1043,16 +1057,48 @@ constructor(
     }
 
     private fun handleParticipantDisconnect(identity: Participant.Identity) {
-        val newParticipants = mutableRemoteParticipants.toMutableMap()
-        val removedParticipant = newParticipants.remove(identity) ?: return
+        // One read-remove under the monitor that getOrCreateRemoteParticipant holds too, before any
+        // unpublishing: of two removals of one participant only one goes on, and a participant
+        // created meanwhile is kept. The monitor is never held across the RTC hops below.
+        val removedParticipant = synchronized(this) {
+            val participants = mutableRemoteParticipants
+            val removed = participants[identity] ?: return
+            mutableRemoteParticipants = participants - identity
+            removed
+        }
+        removedParticipant.onRemovedFromRoom()
         removedParticipant.trackPublications.values.toList().forEach { publication ->
             removedParticipant.unpublishTrack(publication.sid, true)
         }
 
-        mutableRemoteParticipants = newParticipants
         eventBus.postEvent(RoomEvent.ParticipantDisconnected(this, removedParticipant), coroutineScope)
+        removedParticipant.roomEventsJob?.cancel()
 
         localParticipant.handleParticipantDisconnect(identity)
+    }
+
+    /**
+     * Drops remote participants that a previous session left behind, without events: the scope
+     * they would be posted on is already cancelled. A backstop, run by [connect] under [stateLock]:
+     * the teardown removes every participant, and refuses to create one once the room is
+     * [State.DISCONNECTED].
+     */
+    private fun clearLeftoverRemoteParticipants() {
+        val leftovers = synchronized(this) {
+            // Nothing in either can belong to the session about to start.
+            sidToIdentity.clear()
+            mutableRemoteParticipants.values.toList().also {
+                mutableRemoteParticipants = emptyMap()
+            }
+        }
+        if (leftovers.isEmpty()) {
+            return
+        }
+        LKLog.w { "Dropping ${leftovers.size} remote participant(s) left over from the previous session." }
+        leftovers.forEach { participant ->
+            participant.onRemovedFromRoom()
+            participant.roomEventsJob?.cancel()
+        }
     }
 
     fun getParticipantBySid(sid: String): Participant? {
@@ -1079,11 +1125,20 @@ constructor(
         }
     }
 
+    /**
+     * @return null once the room is [State.DISCONNECTED]: the teardown writes that state, then removes
+     * every participant it finds under this monitor, so a participant created afterwards would outlive
+     * the session.
+     */
     @Synchronized
     private fun getOrCreateRemoteParticipant(
         identity: Participant.Identity,
         info: LivekitModels.ParticipantInfo,
-    ): RemoteParticipant {
+    ): RemoteParticipant? {
+        if (state == State.DISCONNECTED) {
+            LKLog.d { "Ignoring participant ${identity.value}: the room is disconnected." }
+            return null
+        }
         var participant = remoteParticipants[identity]
         if (participant != null) {
             return participant
@@ -1092,7 +1147,7 @@ constructor(
         participant = remoteParticipantFactory.create(info)
         participant.internalListener = this
 
-        coroutineScope.launch {
+        participant.roomEventsJob = coroutineScope.launch {
             participant.events.collect {
                 when (it) {
                     is ParticipantEvent.TrackPublished -> {
@@ -1330,8 +1385,11 @@ constructor(
     }
 
     private fun cleanupRemoteParticipantsAndRoomInfo() {
-        remoteParticipants.keys.toMutableSet() // copy keys to avoid concurrent modifications.
-            .forEach { sid -> handleParticipantDisconnect(sid) }
+        // Under the monitor that getOrCreateRemoteParticipant holds: a participant created before this
+        // snapshot is removed below, and once the teardown has written DISCONNECTED, none is created
+        // after it.
+        val identities = synchronized(this) { mutableRemoteParticipants.keys.toList() }
+        identities.forEach { identity -> handleParticipantDisconnect(identity) }
 
         sid = null
         metadata = null
@@ -1576,7 +1634,7 @@ constructor(
             if (info.state == LivekitModels.ParticipantInfo.State.DISCONNECTED) {
                 handleParticipantDisconnect(participantIdentity)
             } else {
-                val participant = getOrCreateRemoteParticipant(participantIdentity, info)
+                val participant = getOrCreateRemoteParticipant(participantIdentity, info) ?: continue
                 if (isNewParticipant) {
                     eventBus.postEvent(RoomEvent.ParticipantConnected(this, participant), coroutineScope)
                 } else {

@@ -69,4 +69,54 @@ class DebounceTest {
 
         assertEquals(listOf(1, 2), completed)
     }
+
+    @Test
+    fun cancelPendingDropsACallThatIsStillWaiting() = runTest {
+        val calls = mutableListOf<Int>()
+        val debounced = debounce<Int, Unit>(20, backgroundScope) { calls.add(it) }
+
+        debounced(1)
+        advanceTimeBy(10)
+        debounced.cancelPending()
+        advanceTimeBy(50)
+        runCurrent()
+
+        assertEquals(emptyList<Int>(), calls)
+    }
+
+    @Test
+    fun cancelPendingLeavesWorkThatHasBegunAlone() = runTest {
+        val release = CompletableDeferred<Unit>()
+        val started = mutableListOf<Int>()
+        val completed = mutableListOf<Int>()
+        val debounced = debounce<Int, Unit>(20, backgroundScope) {
+            started.add(it)
+            release.await()
+            completed.add(it)
+        }
+
+        debounced(1)
+        advanceTimeBy(25)
+        runCurrent()
+        assertEquals(listOf(1), started)
+        debounced.cancelPending()
+        release.complete(Unit)
+        runCurrent()
+
+        assertEquals(listOf(1), completed)
+    }
+
+    @Test
+    fun callsAfterCancelPendingRunAsUsual() = runTest {
+        val calls = mutableListOf<Int>()
+        val debounced = debounce<Int, Unit>(20, backgroundScope) { calls.add(it) }
+
+        debounced(1)
+        debounced.cancelPending()
+        debounced(2)
+        advanceTimeBy(25)
+        runCurrent()
+
+        assertEquals(listOf(2), calls)
+    }
 }

@@ -1,5 +1,5 @@
 /*
- * Copyright 2023-2025 LiveKit, Inc.
+ * Copyright 2023-2026 LiveKit, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -59,6 +59,17 @@ constructor(
         withRTCTrack {
             rtcTrack.setVolume(volume)
         }
+    }
+
+    /**
+     * Stops playback of this track.
+     *
+     * The underlying [rtcTrack] belongs to the subscriber connection, which releases it when the
+     * connection closes, so this does not dispose it. Calling this is optional: the SDK never needs
+     * remote tracks to be disposed.
+     */
+    override fun dispose() {
+        stop()
     }
 
     @AssistedFactory

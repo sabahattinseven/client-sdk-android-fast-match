@@ -1,5 +1,5 @@
 /*
- * Copyright 2023-2025 LiveKit, Inc.
+ * Copyright 2023-2026 LiveKit, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -126,6 +126,34 @@ class RemoteVideoTrackTest : BaseTest() {
 
         Assert.assertEquals(visible, visibilityEvent.isVisible)
         Assert.assertEquals(size, sizeEvent.newDimensions)
+    }
+
+    /**
+     * The subscriber connection owns a remote track's rtcTrack and disposes it when it closes
+     * (RtpReceiver.dispose, called from native code). A second dispose throws there, which aborts
+     * the process, so the app's dispose() must leave it alone.
+     */
+    @Test
+    fun disposeLeavesTheReceiverOwnedTrackToItsConnection() {
+        val rtcTrack = MockVideoStreamTrack(strictDisposal = true)
+        val track = RemoteVideoTrack(
+            name = "track",
+            rtcTrack = rtcTrack,
+            autoManageVideo = false,
+            dispatcher = coroutineRule.dispatcher,
+            receiver = MockRtpReceiver.create(),
+            rtcThreadToken = MockRTCThreadToken(),
+        )
+        track.addRenderer(EmptyVideoSink())
+
+        track.dispose()
+
+        Assert.assertFalse(rtcTrack.isDisposed)
+        Assert.assertTrue("dispose() detaches the renderers", rtcTrack.sinks.isEmpty())
+        Assert.assertFalse("dispose() stops the track", rtcTrack.enabled)
+        // The connection's own teardown still succeeds.
+        rtcTrack.dispose()
+        Assert.assertTrue(rtcTrack.isDisposed)
     }
 }
 

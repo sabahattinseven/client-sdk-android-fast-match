@@ -22,6 +22,7 @@ import io.livekit.android.events.ParticipantEvent
 import io.livekit.android.events.RoomEvent
 import io.livekit.android.events.convert
 import io.livekit.android.room.participant.ConnectionQuality
+import io.livekit.android.room.participant.Participant
 import io.livekit.android.room.track.Track
 import io.livekit.android.test.MockE2ETest
 import io.livekit.android.test.assert.assertIsClassList
@@ -30,6 +31,7 @@ import io.livekit.android.test.events.FlowCollector
 import io.livekit.android.test.mock.MockAudioStreamTrack
 import io.livekit.android.test.mock.MockMediaStream
 import io.livekit.android.test.mock.MockRtpReceiver
+import io.livekit.android.test.mock.MockVideoStreamTrack
 import io.livekit.android.test.mock.TestData
 import io.livekit.android.test.mock.createMediaStreamId
 import io.livekit.android.test.mock.room.track.createMockLocalAudioTrack
@@ -42,11 +44,14 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import livekit.LivekitRtc
 import org.junit.Assert
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -584,4 +589,175 @@ class RoomMockE2ETest : MockE2ETest() {
         connect()
         assertEquals(Room.State.CONNECTED, room.state)
     }
+
+    /**
+     * Media for a track whose publication never arrives is retried for a while, then reported. The
+     * guard for [mediaRetryForADepartedParticipantReportsNothing].
+     */
+    @Test
+    fun mediaForATrackThatIsNeverPublishedIsReported() = runTest {
+        connect()
+        simulateMessageFromServer(TestData.PARTICIPANT_JOIN)
+        val collector = EventCollector(room.events, coroutineRule.scope)
+        addRemoteTrack(MockVideoStreamTrack(), TestData.REMOTE_PARTICIPANT.sid, NEVER_PUBLISHED_TRACK_SID)
+
+        advanceTimeBy(5_000)
+        runCurrent()
+
+        val failures = collector.stopCollecting().filterIsInstance<RoomEvent.TrackSubscriptionFailed>()
+        assertEquals(NEVER_PUBLISHED_TRACK_SID, failures.single().sid)
+    }
+
+    /**
+     * A participant that left takes its media retries with it: a failure reported seconds later
+     * would land in whatever session the room is in by then.
+     */
+    @Test
+    fun mediaRetryForADepartedParticipantReportsNothing() = runTest {
+        connect()
+        simulateMessageFromServer(TestData.PARTICIPANT_JOIN)
+        val collector = EventCollector(room.events, coroutineRule.scope)
+        addRemoteTrack(MockVideoStreamTrack(), TestData.REMOTE_PARTICIPANT.sid, NEVER_PUBLISHED_TRACK_SID)
+
+        simulateMessageFromServer(TestData.PARTICIPANT_DISCONNECT)
+        advanceTimeBy(5_000)
+        runCurrent()
+
+        val events = collector.stopCollecting()
+        assertTrue(events.any { it is RoomEvent.ParticipantDisconnected })
+        assertTrue(events.none { it is RoomEvent.TrackSubscriptionFailed })
+    }
+
+    /**
+     * The signal connection outlives the room's remote cleanup: the engine closes it later in the
+     * teardown. A participant update handled in between must not create a participant on the
+     * disconnected room, where it would survive into the next session.
+     */
+    @Test
+    fun aParticipantUpdateDuringTeardownLeavesNoGhost() = runTest {
+        connect()
+        simulateMessageFromServer(TestData.PARTICIPANT_JOIN)
+        // No Leave reply from the server: the engine then closes inside the room's teardown.
+        wsFactory.registerSignalRequestHandler { it.hasLeave() }
+        var updatedDuringTeardown = false
+        getPublisherPeerConnection().onDispose = {
+            room.onUpdateParticipants(listOf(TestData.REMOTE_PARTICIPANT_B))
+            updatedDuringTeardown = true
+        }
+
+        room.disconnect()
+
+        assertTrue(updatedDuringTeardown)
+        assertEquals(Room.State.DISCONNECTED, room.state)
+        assertTrue(room.remoteParticipants.isEmpty())
+        assertNull(room.getParticipantBySid(TestData.REMOTE_PARTICIPANT_B.sid))
+
+        connect()
+        assertTrue(room.remoteParticipants.isEmpty())
+    }
+
+    /**
+     * Two removals of one participant at once (the room's teardown, a full reconnect, a DISCONNECTED
+     * update) report it once. Here the second removal runs while the first is still unpublishing the
+     * participant's tracks.
+     */
+    @Test
+    fun aParticipantRemovedAgainWhileItIsBeingRemovedIsReportedOnce() = runTest {
+        connect()
+        simulateMessageFromServer(TestData.PARTICIPANT_JOIN)
+        var removedAgain = false
+        val rtcTrack = StopHookAudioTrack {
+            if (!removedAgain) {
+                removedAgain = true
+                room.onUpdateParticipants(TestData.PARTICIPANT_DISCONNECT.update.participantsList)
+            }
+        }
+        addRemoteTrack(rtcTrack, TestData.REMOTE_PARTICIPANT.sid, TestData.REMOTE_AUDIO_TRACK.sid)
+        val collector = EventCollector(room.events, coroutineRule.scope)
+
+        simulateMessageFromServer(TestData.PARTICIPANT_DISCONNECT)
+        val events = collector.stopCollecting()
+
+        assertTrue(removedAgain)
+        assertEquals(1, events.count { it is RoomEvent.ParticipantDisconnected })
+        assertTrue(room.remoteParticipants.isEmpty())
+    }
+
+    /**
+     * A participant that joins while another one is being removed is kept.
+     */
+    @Test
+    fun aParticipantJoiningWhileAnotherIsRemovedIsKept() = runTest {
+        connect()
+        simulateMessageFromServer(TestData.PARTICIPANT_JOIN)
+        var joined = false
+        val rtcTrack = StopHookAudioTrack {
+            if (!joined) {
+                joined = true
+                room.onUpdateParticipants(listOf(TestData.REMOTE_PARTICIPANT_B))
+            }
+        }
+        addRemoteTrack(rtcTrack, TestData.REMOTE_PARTICIPANT.sid, TestData.REMOTE_AUDIO_TRACK.sid)
+
+        simulateMessageFromServer(TestData.PARTICIPANT_DISCONNECT)
+
+        assertTrue(joined)
+        assertEquals(
+            setOf(Participant.Identity(TestData.REMOTE_PARTICIPANT_B.identity)),
+            room.remoteParticipants.keys,
+        )
+    }
+
+    /**
+     * The room stops forwarding the events of a participant that left.
+     */
+    @Test
+    fun aDepartedParticipantsEventsAreNotForwarded() = runTest {
+        connect()
+        simulateMessageFromServer(TestData.PARTICIPANT_JOIN)
+        val departed = room.remoteParticipants.values.single()
+        simulateMessageFromServer(TestData.PARTICIPANT_DISCONNECT)
+        assertTrue(room.remoteParticipants.isEmpty())
+        val participantEvents = EventCollector(departed.events, coroutineRule.scope)
+        val roomEvents = EventCollector(room.events, coroutineRule.scope)
+
+        departed.updateFromInfo(
+            TestData.REMOTE_PARTICIPANT.toBuilder()
+                .clearTracks()
+                .setMetadata("changed_after_leaving")
+                .build(),
+        )
+
+        assertTrue(participantEvents.stopCollecting().any { it is ParticipantEvent.MetadataChanged })
+        assertTrue(roomEvents.stopCollecting().none { it is RoomEvent.ParticipantMetadataChanged })
+    }
+
+    companion object {
+        private const val NEVER_PUBLISHED_TRACK_SID = "TR_never_published"
+    }
+}
+
+/**
+ * A remote audio track that runs [onStop] when the SDK disables it, as unpublishing it does. Every
+ * method the SDK calls is overridden, so no native code runs.
+ */
+private class StopHookAudioTrack(private val onStop: () -> Unit) : livekit.org.webrtc.AudioTrack(1L) {
+    @Volatile
+    private var enabled = true
+
+    override fun id(): String = "stop_hook_audio"
+    override fun kind(): String = AUDIO_TRACK_KIND
+    override fun enabled(): Boolean = enabled
+    override fun setEnabled(enable: Boolean): Boolean {
+        enabled = enable
+        if (!enable) {
+            onStop()
+        }
+        return true
+    }
+
+    override fun state(): State = State.LIVE
+    override fun setVolume(volume: Double) {}
+    override fun dispose() {}
+    override fun isDisposed(): Boolean = false
 }

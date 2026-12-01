@@ -1,5 +1,5 @@
 /*
- * Copyright 2023-2025 LiveKit, Inc.
+ * Copyright 2023-2026 LiveKit, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -21,6 +21,7 @@ import androidx.annotation.VisibleForTesting
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
+import io.livekit.android.coroutines.sdkCoroutineScope
 import io.livekit.android.dagger.InjectionNames
 import io.livekit.android.events.TrackEvent
 import io.livekit.android.room.track.video.VideoSinkVisibility
@@ -28,8 +29,6 @@ import io.livekit.android.room.track.video.ViewVisibility
 import io.livekit.android.util.LKLog
 import io.livekit.android.webrtc.peerconnection.RTCThreadToken
 import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import livekit.org.webrtc.RtpReceiver
@@ -49,7 +48,7 @@ constructor(
     rtcThreadToken: RTCThreadToken,
 ) : VideoTrack(name, rtcTrack, rtcThreadToken) {
 
-    private var coroutineScope = CoroutineScope(dispatcher + SupervisorJob())
+    private var coroutineScope = sdkCoroutineScope("RemoteVideoTrack", dispatcher)
     private val sinkVisibilityMap = mutableMapOf<VideoSink, VideoSinkVisibility>()
     private val visibilities
         get() = sinkVisibilityMap.values
@@ -169,8 +168,15 @@ constructor(
         }
     }
 
+    /**
+     * Detaches all renderers, stops this track, and ends its visibility tracking.
+     *
+     * The underlying [rtcTrack] belongs to the subscriber connection, which releases it when the
+     * connection closes, so this does not dispose it. Calling this is optional: the SDK never needs
+     * remote tracks to be disposed.
+     */
     override fun dispose() {
-        super.dispose()
+        stop()
         coroutineScope.cancel()
     }
 

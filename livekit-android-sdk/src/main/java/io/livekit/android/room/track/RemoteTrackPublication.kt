@@ -1,5 +1,5 @@
 /*
- * Copyright 2023-2025 LiveKit, Inc.
+ * Copyright 2023-2026 LiveKit, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,6 +16,7 @@
 
 package io.livekit.android.room.track
 
+import io.livekit.android.coroutines.sdkCoroutineScope
 import io.livekit.android.dagger.InjectionNames
 import io.livekit.android.events.TrackEvent
 import io.livekit.android.events.collect
@@ -23,7 +24,6 @@ import io.livekit.android.room.participant.RemoteParticipant
 import io.livekit.android.util.debounce
 import io.livekit.android.util.invoke
 import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import livekit.LivekitModels
@@ -38,6 +38,10 @@ class RemoteTrackPublication(
     autoSubscribe: Boolean,
 ) : TrackPublication(info, track, participant) {
 
+    // First in the class body: the properties below launch on it. A SupervisorJob scope, so that one
+    // failed settings update leaves the later ones working.
+    private val coroutineScope = sdkCoroutineScope("RemoteTrackPublication", ioDispatcher)
+
     override var track: Track?
         get() = super.track
         set(value) {
@@ -45,11 +49,16 @@ class RemoteTrackPublication(
                 trackJob?.cancel()
                 trackJob = null
             }
+            if (value == null) {
+                // Only RemoteParticipant.unpublishTrack clears the track, after removing this
+                // publication: a settings update still waiting has nowhere to go.
+                sendUpdateTrackSettings.cancelPending()
+            }
 
             super.track = value
 
             if (value != null) {
-                trackJob = CoroutineScope(ioDispatcher).launch {
+                trackJob = coroutineScope.launch {
                     value.events.collect {
                         when (it) {
                             is TrackEvent.VisibilityChanged -> handleVisibilityChanged(it.isVisible)
@@ -219,16 +228,25 @@ class RemoteTrackPublication(
     }
 
     // Debounce just in case multiple settings get changed at once.
-    internal val sendUpdateTrackSettings = debounce<Unit, Unit>(100L, CoroutineScope(ioDispatcher)) {
+    internal val sendUpdateTrackSettings = debounce<Unit, Unit>(100L, coroutineScope) {
         sendUpdateTrackSettingsImpl()
     }
 
     private fun sendUpdateTrackSettingsImpl() {
         val participant = this.participant.get() as? RemoteParticipant ?: return
-
-        val rtcTrack = track?.rtcTrack
-        if (rtcTrack is livekit.org.webrtc.VideoTrack) {
-            rtcTrack.setShouldReceive(!disabled)
+        // Unpublished, or its participant left, while this update waited.
+        val track = track ?: return
+        val disabled = disabled
+        // On the RTC thread, where the subscriber connection disposes its tracks when it closes: the
+        // disposed check and the call cannot interleave with that teardown. The libwebrtc VideoTrack is
+        // spelled out because a bare VideoTrack in this file means LiveKit's.
+        val live = track.withRTCTrack(defaultValue = false) {
+            (this as? livekit.org.webrtc.VideoTrack)?.setShouldReceive(!disabled)
+            true
+        }
+        if (!live) {
+            // Its connection is gone. A request now would only be queued for the next session.
+            return
         }
 
         participant.signalClient.sendUpdateTrackSettings(

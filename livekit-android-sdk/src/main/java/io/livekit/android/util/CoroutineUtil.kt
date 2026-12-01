@@ -35,15 +35,20 @@ import kotlin.time.Duration
  * A new call only restarts the wait. It never cancels a [destinationFunction] that has already
  * begun: the publisher's offer is created through this, and an offer cancelled half way is
  * applied locally but never sent, after which the connection waits forever for its answer.
+ *
+ * [coroutineScope] needs a SupervisorJob and an exception handler (see `sdkCoroutineScope`). On a
+ * plain-Job scope the first failed call cancels the scope, after which every later call is dropped
+ * silently.
  */
-internal fun <T, R> debounce(
-    waitMs: Long = 300L,
-    coroutineScope: CoroutineScope,
-    destinationFunction: suspend (T) -> R,
-): (T) -> Unit {
-    val lock = Any()
-    var pendingWait: Job? = null
-    return { param: T ->
+internal class Debouncer<T, R>(
+    private val waitMs: Long,
+    private val coroutineScope: CoroutineScope,
+    private val destinationFunction: suspend (T) -> R,
+) : (T) -> Unit {
+    private val lock = Any()
+    private var pendingWait: Job? = null
+
+    override fun invoke(param: T) {
         synchronized(lock) {
             pendingWait?.cancel()
             pendingWait = coroutineScope.launch {
@@ -53,7 +58,27 @@ internal fun <T, R> debounce(
             }
         }
     }
+
+    /**
+     * Drops a call that is still waiting. A [destinationFunction] that has already begun is left
+     * alone.
+     */
+    fun cancelPending() {
+        synchronized(lock) {
+            pendingWait?.cancel()
+            pendingWait = null
+        }
+    }
 }
+
+/**
+ * Creates a [Debouncer] for [destinationFunction].
+ */
+internal fun <T, R> debounce(
+    waitMs: Long = 300L,
+    coroutineScope: CoroutineScope,
+    destinationFunction: suspend (T) -> R,
+): Debouncer<T, R> = Debouncer(waitMs, coroutineScope, destinationFunction)
 
 internal fun <R> ((Unit) -> R).invoke() {
     this.invoke(Unit)
