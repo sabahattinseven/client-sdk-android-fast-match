@@ -180,6 +180,24 @@ class RTCMetricsMockE2ETest : MockE2ETest() {
     }
 
     /**
+     * A tick that fails while it reads the stats is skipped and reported, and the next tick runs:
+     * nothing in libwebrtc's stats should fail the collection.
+     */
+    @Test
+    fun failedMetricsTickIsReportedAndTheLoopGoesOn() = runTest {
+        connect()
+        val unreadable = object : AbstractMap<String, Any>() {
+            override val entries: Set<Map.Entry<String, Any>>
+                get() = throw IllegalStateException("Unreadable stats")
+        }
+        val inbound = RTCStats(1_000_000L, "inbound-rtp", "IN-a", unreadable)
+        getSubscriberPeerConnection().statsReport = RTCStatsReport(1_000_000L, mapOf(inbound.id to inbound))
+        sdkFailures.expect("RTCMetrics.collect", count = 2)
+
+        collectMetricsFor(seconds = 2)
+    }
+
+    /**
      * A batch without series carries nothing, yet takes a reliable sequence number and a slot in the
      * resume buffer.
      */

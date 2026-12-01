@@ -1,5 +1,5 @@
 /*
- * Copyright 2024 LiveKit, Inc.
+ * Copyright 2024-2026 LiveKit, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -77,13 +77,20 @@ class MockCameraEnumerator : CameraEnumerator {
 }
 
 class MockCameraVideoCapturer : CameraVideoCapturer {
+    /** Whether the camera captures: set by [startCapture], cleared by [stopCapture]. */
+    @Volatile
+    var isCapturing = false
+        private set
+
     override fun initialize(p0: SurfaceTextureHelper?, p1: Context?, p2: CapturerObserver?) {
     }
 
     override fun startCapture(p0: Int, p1: Int, p2: Int) {
+        isCapturing = true
     }
 
     override fun stopCapture() {
+        isCapturing = false
     }
 
     override fun changeCaptureFormat(p0: Int, p1: Int, p2: Int) {

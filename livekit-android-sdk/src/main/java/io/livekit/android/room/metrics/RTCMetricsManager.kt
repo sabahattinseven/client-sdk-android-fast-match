@@ -16,6 +16,7 @@
 
 package io.livekit.android.room.metrics
 
+import io.livekit.android.coroutines.reportContainedFailure
 import io.livekit.android.room.RTCEngine
 import io.livekit.android.room.Room
 import io.livekit.android.room.participant.Participant
@@ -38,6 +39,9 @@ import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 
 private const val METRICS_INTERVAL_MS = 1000L
+
+/** Where a metrics iteration's failure is reported, see [reportContainedFailure]. */
+private const val COLLECT_FAILURE_SITE = "RTCMetrics.collect"
 
 /**
  * Handles getting the WebRTC metrics and sending them through the data channels.
@@ -66,7 +70,8 @@ internal suspend fun collectMetrics(room: Room, rtcEngine: RTCEngine) = coroutin
 /**
  * Sends one metrics batch per interval, with the series [collect] finds, until cancelled, until
  * [Room.enableMetrics] is turned off, or until the engine closes. A batch without series is not
- * sent. A failed iteration is logged and skipped: only cancellation leaves with an exception.
+ * sent. An iteration that fails is reported and skipped, and a batch that cannot be sent is logged:
+ * only cancellation leaves with an exception.
  */
 private suspend fun runMetricsLoop(
     room: Room,
@@ -93,7 +98,7 @@ private suspend fun runMetricsLoop(
                 .onFailure { e -> LKLog.i(e) { "Error sending metrics: " } }
         } catch (e: Exception) {
             e.rethrowIfCancellationSignal()
-            LKLog.i(e) { "Error collecting metrics: " }
+            reportContainedFailure(COLLECT_FAILURE_SITE, e) { "Error collecting metrics, skipping this interval." }
         }
     }
 }

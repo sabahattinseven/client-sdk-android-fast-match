@@ -28,6 +28,7 @@ import dagger.assisted.AssistedInject
 import io.livekit.android.ConnectOptions
 import io.livekit.android.audio.AudioRecorderGate
 import io.livekit.android.audio.ScreenAudioCapturer
+import io.livekit.android.coroutines.reportContainedFailure
 import io.livekit.android.dagger.CapabilitiesGetter
 import io.livekit.android.dagger.InjectionNames
 import io.livekit.android.events.ParticipantEvent
@@ -376,11 +377,12 @@ internal constructor(
 
     /**
      * Whether [track] belongs to a publication parked for the next reconnect or room switch, which
-     * republishes it as it is.
+     * republishes it as it is. A muted one does not count: the republish drops it (see
+     * [republishTrack]), so nothing would publish or stop its track afterwards.
      */
     private fun isParkedForRepublish(track: Track): Boolean {
         return synchronized(republishLock) {
-            republishes.orEmpty().any { it.track === track }
+            republishes.orEmpty().any { it.track === track && !it.muted }
         }
     }
 
@@ -989,10 +991,11 @@ internal constructor(
                     participant = this,
                     options = options,
                 )
+                // In the track's slot before the publication can be found: an unpublish that finds
+                // it, on any thread, takes this hold along with it.
+                val replacedHold = if (track is LocalAudioTrack && recorderHold != null) track.replaceRecorderHold(recorderHold) else null
                 addTrackPublication(publication)
-                if (track is LocalAudioTrack && recorderHold != null) {
-                    track.replaceRecorderHold(recorderHold)?.takeIf { it !== recorderHold }?.release()
-                }
+                replacedHold?.takeIf { it !== recorderHold }?.release()
                 LKLog.v { "add track publication $publication" }
 
                 publishListener?.onPublishSuccess(publication)
@@ -1187,7 +1190,15 @@ internal constructor(
         }
 
         val sid = publication.sid
-        updateTrackPublications { remove(sid) }
+        // The recorder hold goes with the publication, in the same step, and only from the call that
+        // removed it: once the publication is gone, a publish of this track on another thread may
+        // store a hold of its own.
+        var hold: AudioRecorderGate.Hold? = null
+        updateTrackPublications {
+            if (remove(sid) != null) {
+                hold = (track as? LocalAudioTrack)?.replaceRecorderHold(null)
+            }
+        }
 
         val detachesSender = engine.connectionState == ConnectionState.CONNECTED
         if (detachesSender) {
@@ -1212,7 +1223,6 @@ internal constructor(
             track.clearSimulcastCodecs()
         }
         if (track is LocalAudioTrack) {
-            val hold = track.replaceRecorderHold(null)
             if (!detachesSender && engine.publisher?.isClosed() == false) {
                 // Its sender stays on a publisher that is still open, as in publishTrackImpl.
                 hold?.keepForTransport()
@@ -1531,10 +1541,25 @@ internal constructor(
                     publishJob.await()
                 }
                 LKLog.d { "published $codec for track ${track.sid}, $trackInfo" }
+            } catch (e: TrackException.PublishException) {
+                // Its AddTrack was aborted with the signal session: a routine drop.
+                LKLog.w(e) { "couldn't publish $codec for track ${track.sid}: the connection went away" }
             } catch (e: Exception) {
                 e.rethrowIfCancellationSignal()
-                LKLog.w(e) { "exception when publishing $codec for track ${track.sid}" }
+                containBackupCodecFailure(codec, track, e)
             }
+        }
+    }
+
+    /**
+     * A backup codec publish of [track] failed with [e]. A routine drop when the session closed, or
+     * began rebuilding its publisher, meanwhile; otherwise unexpected, and reported.
+     */
+    private fun containBackupCodecFailure(codec: VideoCodec, track: LocalVideoTrack, e: Exception) {
+        if (!engine.isPublishable) {
+            LKLog.w(e) { "couldn't publish $codec for track ${track.sid}: the connection went away" }
+        } else {
+            reportContainedFailure(BACKUP_CODEC_FAILURE_SITE, e) { "exception when publishing $codec for track ${track.sid}" }
         }
     }
 
@@ -1618,7 +1643,7 @@ internal constructor(
             republishTrack(pub)
         } catch (e: Exception) {
             e.rethrowIfCancellationSignal()
-            LKLog.w(e) { "Republishing ${pub.sid} failed." }
+            reportContainedFailure(REPUBLISH_FAILURE_SITE, e) { "Republishing ${pub.sid} failed." }
             val track = pub.track ?: return true
             val failure = TrackException.PublishException("Republish failed", e)
             eventBus.postEvent(ParticipantEvent.LocalTrackPublicationFailed(this, track, failure), scope)
@@ -2126,6 +2151,12 @@ private val backupCodecs = listOf(VideoCodec.VP8.codecName, VideoCodec.H264.code
 private fun isBackupCodec(codecName: String) = backupCodecs.contains(codecName)
 
 private const val STALE_RECORDER_HOLD_MESSAGE = "The connection changed while the microphone was starting"
+
+/** Where a republish's unexpected failure is reported, see [reportContainedFailure]. */
+private const val REPUBLISH_FAILURE_SITE = "LocalParticipant.republish"
+
+/** Where a backup codec publish's unexpected failure is reported, see [reportContainedFailure]. */
+private const val BACKUP_CODEC_FAILURE_SITE = "LocalParticipant.backupCodec"
 
 /**
  * Resolves the [Track.Source] a video track is published under: the explicitly requested

@@ -105,7 +105,9 @@ class ConnectRollbackMockE2ETest : MockE2ETest() {
 
     /**
      * A connect cancelled before its join response arrived leaves nothing behind: not the CONNECTING
-     * state that refused every later connect, nor the signal connection.
+     * state that refused every later connect, nor the signal connection. Like every connect that does
+     * not complete, it reports JOIN_FAILURE: apps that own a failed connect in its catch ignore that
+     * reason while the connect is in flight.
      */
     @Test
     fun cancelledConnectResetsTheRoom() = runTest {
@@ -118,7 +120,7 @@ class ConnectRollbackMockE2ETest : MockE2ETest() {
 
         assertEquals(Room.State.DISCONNECTED, room.state)
         assertTrue(abandonedSocket.isClosed)
-        assertEquals(listOf(DisconnectReason.CLIENT_INITIATED), collector.stopCollecting().disconnectReasons())
+        assertEquals(listOf(DisconnectReason.JOIN_FAILURE), collector.stopCollecting().disconnectReasons())
         val engine = component.rtcEngine()
         assertEquals(ConnectionState.DISCONNECTED, engine.connectionState)
         assertFalse(engine.client.isConnected)
@@ -144,7 +146,7 @@ class ConnectRollbackMockE2ETest : MockE2ETest() {
         assertTrue("No Leave was sent.", socket.sentSignalRequests().any { it.hasLeave() })
         assertTrue(socket.isClosed)
         assertFalse("The session was still open.", engine.close())
-        assertEquals(listOf(DisconnectReason.CLIENT_INITIATED), collector.stopCollecting().disconnectReasons())
+        assertEquals(listOf(DisconnectReason.JOIN_FAILURE), collector.stopCollecting().disconnectReasons())
     }
 
     /**
@@ -224,10 +226,11 @@ class ConnectRollbackMockE2ETest : MockE2ETest() {
 
     /**
      * disconnect() during a connection still ends connect() as a cancellation, but only once the room
-     * is DISCONNECTED.
+     * is DISCONNECTED. The room reports the app's own disconnect, CLIENT_INITIATED.
      */
     @Test
     fun disconnectDuringConnectEndsItAfterTheTeardown() = runTest {
+        val collector = EventCollector(room.events, coroutineRule.scope)
         var error: Throwable? = null
         var stateWhenThrown: Room.State? = null
         val job = coroutineRule.scope.launch {
@@ -245,6 +248,7 @@ class ConnectRollbackMockE2ETest : MockE2ETest() {
 
         assertTrue("Expected a cancellation, got $error", error is CancellationException)
         assertEquals(Room.State.DISCONNECTED, stateWhenThrown)
+        assertEquals(listOf(DisconnectReason.CLIENT_INITIATED), collector.stopCollecting().disconnectReasons())
     }
 
     /**

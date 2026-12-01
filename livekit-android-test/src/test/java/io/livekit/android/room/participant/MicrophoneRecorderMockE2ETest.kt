@@ -30,8 +30,13 @@ import io.livekit.android.test.events.EventCollector
 import io.livekit.android.test.mock.SignalRequestHandler
 import io.livekit.android.test.mock.TestData
 import io.livekit.android.test.mock.audio.FakeAudioRecordPrewarmer
+import io.livekit.android.util.flow
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
@@ -40,11 +45,15 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
 
 /**
  * libwebrtc must never be left to open the microphone on its own: every path that makes it
@@ -380,5 +389,60 @@ class MicrophoneRecorderMockE2ETest : MockE2ETest() {
         assertTrue(recorder.isRecording)
         room.localParticipant.unpublishTrack(track)
         assertFalse(recorder.isRecording)
+    }
+
+    /**
+     * An unpublish that finds a microphone publication the moment it appears, before its publish has
+     * returned (from another thread; here from an app collector of the publications, which runs
+     * inline on the publishing thread), gives back that publication's recorder hold. A hold left
+     * behind would keep the microphone on with nothing published.
+     */
+    @Test
+    fun unpublishOfAMicrophonePublicationThatJustAppearedGivesBackItsHold() = runTest {
+        connect()
+        val mic = room.localParticipant.createAudioTrack()
+        val unpublished = AtomicBoolean(false)
+        val unpublisher = coroutineRule.scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            room.localParticipant::trackPublications.flow.first { publications -> publications.values.any { it.track === mic } }
+            room.localParticipant.unpublishTrack(mic)
+            unpublished.set(true)
+        }
+        val publishing = thread(name = "publish") { runBlocking { room.localParticipant.publishAudioTrack(mic) } }
+        publishing.join(5_000)
+        unpublisher.cancel()
+
+        assertFalse(publishing.isAlive)
+        assertTrue("The unpublish never ran.", unpublished.get())
+        assertNull(micPublication())
+        mic.stopPrewarm()
+        assertFalse("The unpublished microphone kept the recorder running.", recorder.isRecording)
+    }
+
+    /**
+     * The other way round: a publish of the same microphone that completes while its unpublish is
+     * still on its way (here from an app collector that publishes it again at once, inline on the
+     * unpublishing thread). The unpublish gives back the hold of the publication it removed, never
+     * the new publication's.
+     */
+    @Test
+    fun publishDuringAnUnpublishOfTheSameMicrophoneKeepsItsHold() = runTest {
+        connect()
+        assertTrue(room.localParticipant.setMicrophoneEnabled(true))
+        val mic = micPublication()!!.track as LocalAudioTrack
+        val republished = AtomicReference<Boolean>()
+        val republisher = coroutineRule.scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            room.localParticipant::trackPublications.flow.first { publications -> publications.values.none { it.track === mic } }
+            republished.set(runBlocking { room.localParticipant.publishAudioTrack(mic) })
+        }
+        val unpublishing = thread(name = "unpublish") { room.localParticipant.unpublishTrack(mic, stopOnUnpublish = false) }
+        unpublishing.join(5_000)
+        republisher.cancel()
+
+        assertFalse(unpublishing.isAlive)
+        assertEquals(true, republished.get())
+        assertSame(mic, micPublication()?.track)
+        // The new publication holds the recorder: a stop waits for its unpublish.
+        mic.stopPrewarm()
+        assertTrue("The new publication lost its hold on the recorder.", recorder.isRecording)
     }
 }

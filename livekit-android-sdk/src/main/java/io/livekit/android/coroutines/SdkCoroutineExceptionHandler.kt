@@ -19,6 +19,7 @@ package io.livekit.android.coroutines
 import androidx.annotation.VisibleForTesting
 import io.livekit.android.util.CloseableCoroutineScope
 import io.livekit.android.util.LKLog
+import io.livekit.android.util.LoggingLevel
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineName
@@ -136,10 +137,17 @@ internal object UnhandledCoroutineExceptions {
     }
 }
 
-private inline fun logError(exception: Throwable, crossinline message: () -> String) {
+/**
+ * Logs [message] at [level] like [LKLog.log], but never throws, also not when the app's logger does:
+ * for code that must not fail, such as a teardown.
+ */
+internal inline fun logQuietly(level: LoggingLevel, exception: Throwable? = null, crossinline message: () -> String) {
     try {
-        LKLog.e(exception) { message() }
+        LKLog.log(level, exception, message)
     } catch (ignored: Throwable) {
         // The app's logger failed; there is nowhere left to report to.
     }
 }
+
+private inline fun logError(exception: Throwable, crossinline message: () -> String) =
+    logQuietly(LoggingLevel.ERROR, exception, message)

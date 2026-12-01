@@ -51,6 +51,7 @@ import io.livekit.android.test.mock.MockVideoCapturer
 import io.livekit.android.test.mock.MockVideoStreamTrack
 import io.livekit.android.test.mock.TestData
 import io.livekit.android.test.mock.camera.MockCameraProvider
+import io.livekit.android.test.mock.camera.MockCameraVideoCapturer
 import io.livekit.android.test.mock.room.track.createMockLocalAudioTrack
 import io.livekit.android.test.util.queuedRequestsForTest
 import io.livekit.android.test.util.toPBByteString
@@ -414,6 +415,30 @@ class LocalParticipantMockE2ETest : MockE2ETest() {
         room.disconnect()
 
         assertEquals(Room.State.DISCONNECTED, room.state)
+    }
+
+    /**
+     * A backup codec publish that fails while the session is up, here because libwebrtc refuses its
+     * sender, is contained in the same way. Unlike an abort by the session's end, that is unexpected,
+     * so it is reported.
+     */
+    @Test
+    fun failedBackupCodecPublishIsReported() = runTest {
+        room.videoTrackPublishDefaults = room.videoTrackPublishDefaults.copy(
+            videoCodec = VideoCodec.VP9.codecName,
+            scalabilityMode = "L3T3",
+            backupCodec = BackupVideoCodec(codec = VideoCodec.VP8.codecName),
+        )
+        connect()
+        assertTrue(room.localParticipant.publishVideoTrack(createLocalTrack()))
+        val publisher = getPublisherPeerConnection()
+        publisher.addTransceiverError = IllegalStateException("The backup codec's sender was refused")
+        sdkFailures.expect("LocalParticipant.backupCodec")
+
+        receiveSubscribedQualityUpdate(room.localParticipant.videoTrackPublications.first().first.sid)
+
+        assertEquals(1, publisher.transceivers.size)
+        assertEquals(Room.State.CONNECTED, room.state)
     }
 
     @Test
@@ -1289,6 +1314,59 @@ class LocalParticipantMockE2ETest : MockE2ETest() {
         completeFullReconnectRejoin()
         assertSame(track, room.localParticipant.getTrackPublication(Track.Source.CAMERA)?.track)
         assertTrue(track.enabled)
+    }
+
+    /**
+     * A muted publication stays parked, but the reconnect does not republish it. A refused enable
+     * must therefore stop the camera it started: with nothing published, nothing could turn it off
+     * again, and the camera (and its privacy indicator) would stay on.
+     */
+    @Test
+    fun refusedCameraEnableStopsTheCameraOfAMutedParkedTrack() = runTest {
+        MockCameraProvider.register()
+        Shadows.shadowOf(context as Application).grantPermissions(Manifest.permission.CAMERA)
+        room.setReconnectionType(ReconnectType.FORCE_FULL_RECONNECT)
+        connect()
+        assertTrue(room.localParticipant.setCameraEnabled(true))
+        assertTrue(room.localParticipant.setCameraEnabled(false))
+        val track = room.localParticipant.getOrCreateDefaultVideoTrack()
+        val camera = track.capturer as MockCameraVideoCapturer
+        assertFalse(camera.isCapturing)
+        disconnectPeerConnection()
+        testScheduler.advanceTimeBy(1000)
+        assertNull(component.rtcEngine().publisher)
+
+        assertFalse(room.localParticipant.setCameraEnabled(true))
+
+        assertFalse("The refused enable left the camera capturing.", camera.isCapturing)
+        completeFullReconnectRejoin()
+        assertNull(room.localParticipant.getTrackPublication(Track.Source.CAMERA))
+        assertFalse(camera.isCapturing)
+        assertFalse(track.enabled)
+    }
+
+    /**
+     * The same for a muted microphone: the refused enable leaves the track disabled, as its muted
+     * publication had it, rather than enabled with nothing that publishes it.
+     */
+    @Test
+    fun refusedMicrophoneEnableLeavesAMutedParkedTrackDisabled() = runTest {
+        room.setReconnectionType(ReconnectType.FORCE_FULL_RECONNECT)
+        connect()
+        assertTrue(room.localParticipant.setMicrophoneEnabled(true))
+        assertTrue(room.localParticipant.setMicrophoneEnabled(false))
+        val track = room.localParticipant.getOrCreateDefaultAudioTrack()
+        assertFalse(track.enabled)
+        disconnectPeerConnection()
+        testScheduler.advanceTimeBy(1000)
+        assertNull(component.rtcEngine().publisher)
+
+        assertFalse(room.localParticipant.setMicrophoneEnabled(true))
+
+        assertFalse("The refused enable left the microphone track enabled.", track.enabled)
+        completeFullReconnectRejoin()
+        assertNull(room.localParticipant.getTrackPublication(Track.Source.MICROPHONE))
+        assertFalse(track.enabled)
     }
 
     /**

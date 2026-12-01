@@ -668,6 +668,7 @@ class ReconnectTeardownMockE2ETest : MockE2ETest() {
             throw IllegalStateException("Recorder start failed")
         }
         val events = EventCollector(room.localParticipant.events, coroutineRule.scope)
+        sdkFailures.expect("LocalParticipant.republish")
 
         completeFullReconnect()
 

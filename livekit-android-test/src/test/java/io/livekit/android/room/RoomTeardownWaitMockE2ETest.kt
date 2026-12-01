@@ -25,11 +25,14 @@ import io.livekit.android.test.MockE2ETest
 import io.livekit.android.test.events.EventCollector
 import io.livekit.android.test.mock.TestData
 import io.livekit.android.test.util.awaitBounded
+import io.livekit.android.util.LKLog
+import io.livekit.android.util.LoggingLevel
 import io.livekit.android.util.flow
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -541,6 +544,100 @@ class RoomTeardownWaitMockE2ETest : MockE2ETest() {
             listOf(DisconnectReason.SERVER_SHUTDOWN),
             collector.stopCollecting().filterIsInstance<RoomEvent.Disconnected>().map { it.reason },
         )
+    }
+
+    /**
+     * A transport callback (or the reconnect job) that read the state just before the teardown wrote
+     * DISCONNECTED writes CONNECTED (or RECONNECTING) just after it. The teardown still ends
+     * DISCONNECTED: otherwise the next connect() is refused, and an app that checks the state takes
+     * the Disconnected it gets for a stale one.
+     *
+     * White-box: such a callback checks the state and writes it a few instructions apart, with nothing
+     * that could hold it in between. So the test writes the state as that callback would, on the
+     * teardown's thread right after DISCONNECTED, before the engine is closed.
+     */
+    @Test
+    fun stateWrittenOverDuringTheTeardownEndsDisconnected() = runTest {
+        connect()
+        swallowServerLeave()
+        val collector = EventCollector(room.events, coroutineRule.scope)
+        val wroteOver = AtomicBoolean(false)
+        val racingCallback = coroutineRule.scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            room::state.flow.first { it == Room.State.DISCONNECTED }
+            (room::state.flow as MutableStateFlow<Room.State>).value = Room.State.CONNECTED
+            wroteOver.set(true)
+        }
+        val teardown = thread(name = "teardown") { room.disconnect() }
+        teardown.join(5_000)
+        racingCallback.cancel()
+
+        assertFalse(teardown.isAlive)
+        assertTrue("The racing write never happened.", wroteOver.get())
+        assertEquals(Room.State.DISCONNECTED, room.state)
+        assertEquals(
+            listOf(DisconnectReason.CLIENT_INITIATED),
+            collector.stopCollecting().filterIsInstance<RoomEvent.Disconnected>().map { it.reason },
+        )
+        connect()
+        assertEquals(Room.State.CONNECTED, room.state)
+    }
+
+    /**
+     * A disconnect() never fails because the app's logger does: here one on the main thread, which
+     * does not wait for the teardown running elsewhere, and logs that it does not.
+     */
+    @Test
+    fun disconnectThatDoesNotWaitSurvivesAFailingLogger() = runTest {
+        connect()
+        swallowServerLeave()
+        val mainThread = AtomicReference<Thread>()
+        room.isMainThread = { Thread.currentThread() === mainThread.get() }
+        val entered = CountDownLatch(1)
+        val gate = CountDownLatch(1)
+        val blocker = blockTeardownAtDisconnected(entered, gate)
+        val first = thread(name = "teardown") { room.disconnect() }
+        val outcome = AtomicReference<Result<Unit>>()
+        try {
+            assertTrue("The teardown never started.", entered.await(5, TimeUnit.SECONDS))
+            val main = thread(start = false, name = "main") { outcome.set(runCatching { room.disconnect() }) }
+            mainThread.set(main)
+            withLoggerFailingOn(main) {
+                main.start()
+                main.join(5_000)
+            }
+            assertFalse(main.isAlive)
+        } finally {
+            gate.countDown()
+            first.join(5_000)
+            blocker.cancel()
+        }
+
+        assertEquals(null, outcome.get().exceptionOrNull())
+        assertFalse(first.isAlive)
+        assertEquals(Room.State.DISCONNECTED, room.state)
+    }
+
+    /**
+     * Runs [block] with an app logger that throws on [thread], and logs as before on every other one.
+     */
+    private fun withLoggerFailingOn(thread: Thread, block: () -> Unit) {
+        val previousLogger = LKLog.logger
+        val previousLevel = LKLog.loggingLevel
+        LKLog.logger = object : LKLog.Logger {
+            override fun log(priority: LoggingLevel, t: Throwable?, message: String) {
+                if (Thread.currentThread() === thread) {
+                    throw IllegalStateException("The app's logger failed.")
+                }
+                previousLogger?.log(priority, t, message)
+            }
+        }
+        LKLog.loggingLevel = LoggingLevel.VERBOSE
+        try {
+            block()
+        } finally {
+            LKLog.logger = previousLogger
+            LKLog.loggingLevel = previousLevel
+        }
     }
 
     /**

@@ -38,6 +38,7 @@ import io.livekit.android.audio.AudioSwitchHandler
 import io.livekit.android.audio.AuthedAudioProcessingController
 import io.livekit.android.audio.CommunicationWorkaround
 import io.livekit.android.audio.startPreconnectAudioJob
+import io.livekit.android.coroutines.logQuietly
 import io.livekit.android.coroutines.reportContainedFailure
 import io.livekit.android.coroutines.sdkCoroutineScope
 import io.livekit.android.dagger.InjectionNames
@@ -79,6 +80,7 @@ import io.livekit.android.room.types.toSDKType
 import io.livekit.android.room.util.ConnectionWarmer
 import io.livekit.android.util.FlowObservable
 import io.livekit.android.util.LKLog
+import io.livekit.android.util.LoggingLevel
 import io.livekit.android.util.TimeoutException
 import io.livekit.android.util.flow
 import io.livekit.android.util.flowDelegate
@@ -603,10 +605,18 @@ constructor(
     /**
      * Connect to a LiveKit Room.
      *
-     * When this throws, the attempt has been rolled back first: the room is [State.DISCONNECTED] and
-     * [RoomEvent.Disconnected] has been posted, unless a newer [connect] or [switchRoom] owns the room
-     * by then, and a server that had admitted this participant has been sent a Leave. Cancelling the
-     * calling coroutine therefore suspends it until that rollback is done.
+     * When this throws once the attempt has begun, the attempt has been rolled back first: the room is
+     * [State.DISCONNECTED] and [RoomEvent.Disconnected] has been posted, unless a newer [connect] or
+     * [switchRoom] owns the room by then, and a server that had admitted this participant has been
+     * sent a Leave. Cancelling the calling coroutine therefore suspends it until that rollback is
+     * done. The [IllegalStateException] for a room that is not disconnected comes before anything
+     * begins: nothing is rolled back and nothing is posted then.
+     *
+     * The reason that [RoomEvent.Disconnected] carries:
+     * - [DisconnectReason.JOIN_FAILURE] when the connection failed or the calling coroutine was
+     *   cancelled: a connect that does not complete reports JOIN_FAILURE.
+     * - [DisconnectReason.CLIENT_INITIATED] when [disconnect] or [release] was called meanwhile.
+     * - The server's or the engine's reason when they ended the session.
      *
      * When the server or the engine ends the session while this is still connecting, this throws a
      * [RoomException.ConnectException] that tells why. A session that ends while the tracks of
@@ -712,8 +722,9 @@ constructor(
         try {
             attempt.job.join()
         } catch (e: CancellationException) {
-            // join() throws only when this caller is cancelled.
-            rollBackConnect(attempt, DisconnectReason.CLIENT_INITIATED, sendLeave = true)
+            // join() throws only when this caller is cancelled. A connect that does not complete
+            // reports JOIN_FAILURE, whatever ended it on the caller's side.
+            rollBackConnect(attempt, DisconnectReason.JOIN_FAILURE, sendLeave = true)
             throw e
         }
         val error = failure ?: return null
@@ -898,7 +909,7 @@ constructor(
         if (engine.holdsSessionLifecycleLock) {
             // App code that the engine runs inline while it closes the session, such as a publish
             // it aborts: that close reports the disconnect itself once it is done.
-            LKLog.d { "Not disconnecting from inside an engine close; that close ends the session." }
+            logQuietly(LoggingLevel.DEBUG) { "Not disconnecting from inside an engine close; that close ends the session." }
             return
         }
         if (isTearingDownOrDisconnected()) {
@@ -972,7 +983,7 @@ constructor(
                 job.join()
             }
         } catch (e: TimeoutException) {
-            LKLog.w(e) { "Timed out waiting for metrics collection to stop." }
+            logQuietly(LoggingLevel.WARN, e) { "Timed out waiting for metrics collection to stop." }
         }
         synchronized(metricsLock) {
             if (metricsJob === job) {
@@ -1157,13 +1168,18 @@ constructor(
      * other shared resources are released only after that teardown has finished. When this cannot
      * wait for it (on the main thread, from within the teardown, or after 10 seconds), it returns
      * and they are released as soon as the teardown completes.
+     *
+     * When the teardown could not release the session's peer connections, an ERROR is logged and
+     * these shared resources are kept for good, the microphone recorder included, which keeps
+     * running if it was: those connections may still use them, and releasing them anyway could
+     * crash the app.
      */
     fun release() {
         keepLocalMediaOnDisconnect = false
         if (engine.holdsSessionLifecycleLock) {
             // App code that the engine runs inline while it closes the session: the teardown that
             // follows that close releases the room once it has finished.
-            LKLog.w { "Room.release() from inside an engine close; releasing once the room has disconnected." }
+            logQuietly(LoggingLevel.WARN) { "Room.release() from inside an engine close; releasing once the room has disconnected." }
             releaseRequested.set(true)
             activeTeardown?.takeUnless { it.isDone }?.runWhenDone(::releaseResources)
             return
@@ -1174,7 +1190,7 @@ constructor(
             // Called from inside the teardown, on the main thread, or the teardown is taking too
             // long: the factory and the audio module must outlive the peer connections it is
             // still closing.
-            LKLog.w { "Room.release() during a disconnect that is still running; releasing once it has finished." }
+            logQuietly(LoggingLevel.WARN) { "Room.release() during a disconnect that is still running; releasing once it has finished." }
             teardown.runWhenDone(::releaseResources)
         } else {
             releaseResources()
@@ -1206,7 +1222,7 @@ constructor(
         if (engine.hasLiveTransport) {
             // Peer connections that could not be released may still record and use the factory:
             // leaking both beats freeing them under live connections.
-            LKLog.e { "Room.release(): peer connections are still up; keeping the recorder and the peer connection factory." }
+            logQuietly(LoggingLevel.ERROR) { "Room.release(): peer connections are still up; keeping the recorder and the peer connection factory." }
             return
         }
         // The recording thread calls into the native audio module; it must be gone before the
@@ -1630,7 +1646,7 @@ constructor(
         if (engine.holdsSessionLifecycleLock) {
             // App code that the engine runs inline while it closes the session: that close reports
             // the disconnect itself once it is done, and a teardown here would wait for the lock.
-            LKLog.d { "Not tearing down from inside an engine close; that close ends the session." }
+            logQuietly(LoggingLevel.DEBUG) { "Not tearing down from inside an engine close; that close ends the session." }
             return
         }
         if (isTearingDownOrDisconnected() || isStale(targetSessionId)) {
@@ -1647,7 +1663,7 @@ constructor(
             }
         } catch (e: InterruptedException) {
             interruptedMeanwhile = true
-            LKLog.e(e) { "Interrupted while disconnecting." }
+            logQuietly(LoggingLevel.ERROR, e) { "Interrupted while disconnecting." }
         } catch (e: Exception) {
             reportContainedFailure(TEARDOWN_FAILURE_SITE, e) { "Failed to disconnect." }
         } finally {
@@ -1724,7 +1740,7 @@ constructor(
                 switchMutex.withLock { }
             }
         } catch (e: TimeoutException) {
-            LKLog.w(e) { "A replaced switch is still tearing its connection down; disconnecting anyway." }
+            logQuietly(LoggingLevel.WARN, e) { "A replaced switch is still tearing its connection down; disconnecting anyway." }
         }
         // Likewise for an initial connect still in flight. The engine only becomes
         // closable once its join has returned, so a join response landing after the
@@ -1762,7 +1778,7 @@ constructor(
             if (!lastRound) {
                 return@withLock true
             }
-            LKLog.w { "Tearing down while a connection attempt is still running." }
+            logQuietly(LoggingLevel.WARN) { "Tearing down while a connection attempt is still running." }
         }
         // Runs to the end even if the waiting thread is interrupted meanwhile.
         withContext(NonCancellable) {
@@ -1803,6 +1819,7 @@ constructor(
             runContained("clean up remote participants") { cleanupRemoteParticipantsAndRoomInfo() }
             runContained("fail pending RPCs") { localParticipant.failAllPendingRpcs() }
             runContained("close the engine") { engine.close(sendLeave = sendLeave) }
+            restoreDisconnectedState()
             runContained("clean up local tracks") { localParticipant.cleanup() }
             runContained("dispose the local participant") { localParticipant.dispose() }
         } finally {
@@ -1816,6 +1833,21 @@ constructor(
         // Ensure all observers see the disconnected before closing scope.
         eventBus.postEvent(RoomEvent.Disconnected(this@Room, null, reason), coroutineScope).join()
         coroutineScope.cancel()
+    }
+
+    /**
+     * In [tearDownLocked], once the engine is closed: writes DISCONNECTED again when an engine
+     * callback wrote over it. [onEngineConnected] and the other callbacks check the state and write
+     * it without [stateLock], so one that checked just before the teardown wrote DISCONNECTED writes
+     * just after it. By now none is left: the close flushed the transport callbacks queued on the
+     * RTC thread, removed their listeners, and drained the reconnect job (for a bounded time).
+     */
+    private fun restoreDisconnectedState() {
+        if (state == State.DISCONNECTED) {
+            return
+        }
+        logQuietly(LoggingLevel.DEBUG) { "An engine callback wrote over the disconnected state during the teardown; restoring it." }
+        runContained("publish the disconnected state") { state = State.DISCONNECTED }
     }
 
     /**
@@ -1921,11 +1953,11 @@ constructor(
             return true
         }
         if (!mayWaitHereFor(teardown)) {
-            LKLog.d { "Not waiting on ${Thread.currentThread().name} for the disconnect running on ${teardown.thread.name}." }
+            logQuietly(LoggingLevel.DEBUG) { "Not waiting on ${Thread.currentThread().name} for the disconnect running on ${teardown.thread.name}." }
             return false
         }
         if (!teardown.await(teardownWaitTimeout)) {
-            LKLog.w { "The disconnect running on ${teardown.thread.name} did not finish within $teardownWaitTimeout." }
+            logQuietly(LoggingLevel.WARN) { "The disconnect running on ${teardown.thread.name} did not finish within $teardownWaitTimeout." }
             return false
         }
         return true

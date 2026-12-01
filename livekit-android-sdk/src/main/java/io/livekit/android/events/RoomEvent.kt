@@ -91,7 +91,12 @@ sealed class RoomEvent(val room: Room) : Event() {
      *
      * Posted once the session's connection, remote participants and local publications have been
      * released. Delivered asynchronously like every event, so it can arrive after a new
-     * [Room.connect] has started; [sessionId] tells which session ended.
+     * [Room.connect] has started; [sessionId] tells which session ended. [Room.connect] lists the
+     * [reason] of a connection attempt that did not complete.
+     *
+     * When the session's peer connections could not be released, it is posted all the same, once the
+     * rest is released: the session has ended. An ERROR is logged then, and the room keeps its
+     * shared resources and the microphone recorder for good, see [Room.release].
      */
     class Disconnected(room: Room, val error: Exception?, val reason: DisconnectReason) : RoomEvent(room)
 
