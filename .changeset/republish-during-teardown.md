@@ -1,0 +1,5 @@
+---
+"client-sdk-android": patch
+---
+
+Fixed a crash (`IllegalStateException: publisher is not configured yet!`) when a disconnect, a release or a server Leave landed while a full reconnect was republishing tracks. Closing the session now waits (bounded, 1 s) for the reconnect job before it tears the transport down; a publish is refused with "Not connected!", without starting the microphone, while the engine is closing or has no publisher, and ends as a cancellation rather than an exception when its reconnect or switch was cancelled; a cancelled caller no longer sends an AddTrack. A track that fails to republish is reported through `TrackPublicationFailed` and stays parked (or is stopped) instead of failing the whole reconnect, a refused camera or microphone enable during the rejoin no longer stops a track the reconnect republishes, a resume whose state sync fails falls back to a full reconnect, and a `ReconnectPolicy` that throws, a `CancellationException` included, gives up with `Disconnected(UNKNOWN_REASON)`.
