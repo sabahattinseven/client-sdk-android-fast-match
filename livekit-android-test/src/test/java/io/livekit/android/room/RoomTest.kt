@@ -401,6 +401,47 @@ class RoomTest {
     }
 
     /**
+     * A connect whose setup fails once the room is CONNECTING, here with an Error from the app's audio
+     * handler, rolls the room back before it throws: it no longer leaves the room CONNECTING, refusing
+     * every later connect.
+     */
+    @Test
+    fun connectWhoseSetupFailsRollsTheRoomBack() = runTest {
+        val setupError = InjectedError("Audio handler failed to start")
+        room = createRoom(
+            audioHandler = object : AudioHandler {
+                override fun start() {
+                    throw setupError
+                }
+
+                override fun stop() {}
+            },
+        )
+        rtcEngine.stub {
+            onBlocking { rtcEngine.client }
+                .doReturn(Mockito.mock(SignalClient::class.java))
+        }
+        val eventCollector = EventCollector(room.events, coroutineRule.scope)
+
+        val thrown = try {
+            room.connect(url = TestData.EXAMPLE_URL, token = "")
+            null
+        } catch (e: Throwable) {
+            e
+        }
+
+        val events = eventCollector.stopCollecting()
+        assertTrue("Expected the setup's error, got $thrown", generateSequence(thrown) { it.cause }.any { it === setupError })
+        assertEquals(Room.State.DISCONNECTED, room.state)
+        assertEquals(
+            listOf(DisconnectReason.JOIN_FAILURE),
+            events.filterIsInstance<RoomEvent.Disconnected>().map { it.reason },
+        )
+    }
+
+    private class InjectedError(message: String) : Error(message)
+
+    /**
      * A remote participant cleanup that fails part way leaves the rest of its participants behind.
      * The teardown goes on, and the next connect drops them before its session starts.
      */

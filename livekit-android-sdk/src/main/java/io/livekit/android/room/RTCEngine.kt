@@ -367,7 +367,7 @@ internal constructor(
             LKLog.w { "Found a transport left over from an abandoned connection attempt, closing it." }
             closeResources("Stale transport")
         }
-        withSessionLifecycle {
+        val joinScope = withSessionLifecycle {
             coroutineScope.close()
             coroutineScope = newSessionScope()
             this.ownerSessionId = ownerSessionId
@@ -375,8 +375,51 @@ internal constructor(
             sessionToken = token
             connectOptions = options
             lastRoomOptions = roomOptions
+            coroutineScope
         }
-        return joinImpl(url, token, options, roomOptions)
+        var joined = false
+        try {
+            return joinImpl(url, token, options, roomOptions).also { joined = true }
+        } finally {
+            if (!joined) {
+                abortUnopenedSession(joinScope)
+            }
+        }
+    }
+
+    /**
+     * Releases what a [join] that failed or was cancelled before it opened the session left behind.
+     * The signal client counts itself connected, and starts its request queue and its pings, as soon
+     * as the join response arrives, before the join resumes, while [close] does nothing until the
+     * session is open.
+     *
+     * @param joinScope the scope [join] began the session with. A session begun since, by another
+     * join or a switch, is left alone.
+     */
+    private fun abortUnopenedSession(joinScope: CloseableCoroutineScope) {
+        withSessionLifecycle {
+            if (!isClosed || coroutineScope !== joinScope) {
+                // The session opened, and whoever cancelled or failed the join closes it; or the
+                // engine belongs to a newer session.
+                return
+            }
+            try {
+                // Goes out only when the server has admitted this participant.
+                client.sendLeave()
+                // Keeps the queued requests: the connection may be retried in another region.
+                client.close(reason = "Join aborted", shouldClearQueuedRequests = false)
+            } catch (e: Exception) {
+                LKLog.w(e) { "Failed to release the signal connection of an aborted join." }
+            }
+            abortPendingPublishTracks()
+            connectStartedAtMs = null
+            sessionUrl = null
+            sessionToken = null
+            connectOptions = null
+            lastRoomOptions = null
+            // CONNECTING -> DISCONNECTED has no side effects: only a CONNECTED session reconnects.
+            connectionState = ConnectionState.DISCONNECTED
+        }
     }
 
     /**
@@ -725,10 +768,13 @@ internal constructor(
      * A teardown step that fails is logged and the teardown goes on; an interrupt pending on the
      * calling thread is held back until the teardown is done.
      *
+     * @param sendLeave tells the server that this participant leaves, before the connection closes:
+     * for a session the server may have admitted that nobody has told yet.
      * @return whether this call closed the session. False when it was already closed, in which
      * case whoever closed it is the one to report the disconnect.
      */
-    fun close(reason: String = "Normal Closure"): Boolean = closeSession(reason) != null
+    fun close(reason: String = "Normal Closure", sendLeave: Boolean = false): Boolean =
+        closeSession(reason, sendLeave) != null
 
     /**
      * A session that [closeSession] closed.
@@ -741,12 +787,13 @@ internal constructor(
      * The body of [close]. When called by the reconnect job giving up ([selfClosingJob] set), it
      * closes only the session the job belongs to, and backs off from a close() already under way.
      *
+     * @param sendLeave see [close].
      * @param expectedSessionJob when set, closes the session only while this is still the open
      * session's job: a failure of an ended session's coroutine must not close the next session.
      * @return the session this call closed, even when a later step of its teardown failed; null
      * when it closed nothing.
      */
-    internal fun closeSession(reason: String, expectedSessionJob: Job? = null): ClosedSession? {
+    internal fun closeSession(reason: String, sendLeave: Boolean = false, expectedSessionJob: Job? = null): ClosedSession? {
         // Held back until the teardown is done: with the flag set, every blocking step below would
         // throw at once and leave the session half closed.
         val wasInterrupted = Thread.interrupted()
@@ -770,6 +817,10 @@ internal constructor(
                 LKLog.v { "Close - $reason" }
                 isClosed = true
                 val closed = ClosedSession(ownerSessionId)
+                if (sendLeave) {
+                    // Once the session counts as closed: a server Leave answering it closes nothing more.
+                    teardownStep("send leave") { client.sendLeave() }
+                }
                 val reconnectJob = reconnectingJob
                 reconnectingJob = null
                 // Before anything unwinds: publish cleanup from here on must leave the publisher
@@ -880,7 +931,8 @@ internal constructor(
             val wasOpen = !isClosed
             val owner = ownerSessionId
             try {
-                closeSession("Internal error", expectedSessionJob = sessionJob)
+                // The server has not ended the session: tell it, so the participant leaves at once.
+                closeSession("Internal error", sendLeave = true, expectedSessionJob = sessionJob)
             } catch (t: Throwable) {
                 teardownError = t
                 // The lock is held throughout: only this call can have marked the session closed.

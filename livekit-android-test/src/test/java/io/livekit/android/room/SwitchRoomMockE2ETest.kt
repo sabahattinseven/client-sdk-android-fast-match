@@ -31,9 +31,13 @@ import io.livekit.android.test.mock.TestData
 import io.livekit.android.test.util.toPBByteString
 import io.livekit.android.util.flow
 import io.livekit.android.util.toOkioByteString
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import livekit.LivekitRtc
@@ -52,6 +56,10 @@ import org.mockito.Mockito
 import org.mockito.Mockito.mock
 import org.robolectric.RobolectricTestRunner
 import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
 
 @ExperimentalCoroutinesApi
 @RunWith(RobolectricTestRunner::class)
@@ -378,6 +386,49 @@ class SwitchRoomMockE2ETest : MockE2ETest() {
         assertTrue(oldSubscriber.isDisposed)
         connect()
         assertEquals(Room.State.CONNECTED, room.state)
+    }
+
+    /**
+     * A disconnect() that sees SWITCHING sees that switch too, even while switchRoom() is still
+     * setting it up: it cancels the switch before the switch touches the old room's connection.
+     */
+    @Test
+    fun disconnectDuringSwitchSetupCancelsTheSwitchBeforeItStarts() = runTest {
+        connect()
+        // No answer to the disconnect's Leave: the room's own teardown closes the engine.
+        wsFactory.registerSignalRequestHandler { it.hasLeave() }
+        val inSetup = CountDownLatch(1)
+        val proceed = CountDownLatch(1)
+        // Runs inline on the thread that publishes SWITCHING, inside switchRoom()'s setup.
+        val setupBlocker = CoroutineScope(Dispatchers.Unconfined).launch {
+            room::state.flow.first { it == Room.State.SWITCHING }
+            inSetup.countDown()
+            proceed.await(10, TimeUnit.SECONDS)
+        }
+        // The disconnect has cancelled what it saw and goes for the state lock: let switchRoom() go on.
+        room.beforeTeardownLock = { proceed.countDown() }
+        val socketsBefore = wsFactory.createdWebSocketCount
+        val switchOutcome = AtomicReference<Result<Unit>>()
+        val switching = thread(name = "switch") {
+            switchOutcome.set(runBlocking { room.switchRoom("ws://www.example2.com", "token_b") })
+        }
+        try {
+            assertTrue("switchRoom() never reached its setup.", inSetup.await(5, TimeUnit.SECONDS))
+            val disconnecting = thread(name = "disconnect") { room.disconnect() }
+            disconnecting.join(5_000)
+            switching.join(5_000)
+            assertFalse(disconnecting.isAlive)
+            assertFalse(switching.isAlive)
+        } finally {
+            proceed.countDown()
+            setupBlocker.cancel()
+            room.beforeTeardownLock = null
+        }
+
+        assertEquals("The cancelled switch opened a socket.", socketsBefore, wsFactory.createdWebSocketCount)
+        assertEquals(true, switchOutcome.get()?.isFailure)
+        assertEquals(Room.State.DISCONNECTED, room.state)
+        assertTrue(component.rtcEngine().isClosed)
     }
 
     private fun createLocalVideoTrack(

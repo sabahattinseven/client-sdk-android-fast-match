@@ -16,8 +16,11 @@
 
 package io.livekit.android.test
 
+import android.Manifest
+import android.app.Application
 import io.livekit.android.room.ReconnectType
 import io.livekit.android.room.Room
+import io.livekit.android.room.track.Track
 import io.livekit.android.test.mock.MockPeerConnection
 import io.livekit.android.test.mock.MockVideoStreamTrack
 import io.livekit.android.test.mock.TestData
@@ -27,14 +30,17 @@ import io.livekit.android.test.util.awaitBounded
 import io.livekit.android.test.util.isBlockedEnteringAddTrack
 import io.livekit.android.test.util.lockForTest
 import io.livekit.android.test.util.parkedRepublishesForTest
+import io.livekit.android.test.util.publishLockForTest
 import io.livekit.android.test.util.queuedRequestsForTest
 import io.livekit.android.test.util.reconnectingJobForTest
 import io.livekit.android.util.flow
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import livekit.LivekitRtc
 import livekit.org.webrtc.MediaStreamTrack
 import livekit.org.webrtc.MockPeerConnectionFactory
@@ -45,6 +51,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.robolectric.Shadows
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -168,6 +175,26 @@ class MockE2EHarnessTest : MockE2ETest() {
         holder.join(5_000)
         assertFalse(holder.isAlive)
         assertTrue(checkNotNull(requestsWhileHeld.get()).none { it.hasAddTrack() })
+    }
+
+    @Test
+    fun holdingTheMicrophonePublishLockParksAnEnable() = runTest {
+        Shadows.shadowOf(context as Application).grantPermissions(Manifest.permission.RECORD_AUDIO)
+        connect()
+        val lock = room.localParticipant.publishLockForTest(Track.Source.MICROPHONE)
+        lock.lock()
+        val enabled = try {
+            val enabling = async { room.localParticipant.setMicrophoneEnabled(true) }
+            runCurrent()
+            assertTrue("The enable did not wait for the lock.", enabling.isActive)
+            assertNull(room.localParticipant.getTrackPublication(Track.Source.MICROPHONE))
+            enabling
+        } finally {
+            lock.unlock()
+        }
+
+        assertTrue(enabled.await())
+        assertNotNull(room.localParticipant.getTrackPublication(Track.Source.MICROPHONE))
     }
 
     @Test

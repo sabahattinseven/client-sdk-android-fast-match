@@ -352,6 +352,36 @@ class RTCEngineMockE2ETest : MockE2ETest() {
         assertEquals(PeerConnection.IceConnectionState.CLOSED, publisher.iceConnectionState())
     }
 
+    /**
+     * The signal client marks itself connected, and starts its request queue and pings, as soon as the
+     * join response arrives, before the join resumes. A join cancelled in between, which a close cannot
+     * reach yet, releases that signal client itself.
+     */
+    @Test
+    fun joinCancelledWhileTheJoinResponseIsHandledReleasesTheSignalClient() = runTest {
+        // Joins on the engine directly, so that no room-level rollback closes anything.
+        val joinJob = launch { rtcEngine.join(TestData.EXAMPLE_URL, "token", ConnectOptions(), RoomOptions()) }
+        // Queued until the join response arrives, which sends it before the join resumes.
+        rtcEngine.client.sendMuteTrack("TR_queued", true)
+        wsFactory.registerSignalRequestHandler { request ->
+            if (request.hasMute()) {
+                joinJob.cancel()
+                true
+            } else {
+                false
+            }
+        }
+        wsFactory.listener.onOpen(wsFactory.ws, createOpenResponse(wsFactory.request))
+
+        simulateMessageFromServer(TestData.JOIN)
+        joinJob.join()
+
+        assertTrue(joinJob.isCancelled)
+        assertFalse("The signal client still counts as connected.", rtcEngine.client.isConnected)
+        assertEquals(ConnectionState.DISCONNECTED, rtcEngine.connectionState)
+        assertTrue(rtcEngine.isClosed)
+    }
+
     @Test
     fun customRtcConfigWithEmptyIceServersUsesServerIceServers() = runTest {
         val connectJob = async {

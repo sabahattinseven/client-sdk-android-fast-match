@@ -91,11 +91,13 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -596,163 +598,261 @@ constructor(
     /**
      * Connect to a LiveKit Room.
      *
+     * When this throws, the attempt has been rolled back first: the room is [State.DISCONNECTED] and
+     * [RoomEvent.Disconnected] has been posted, unless a newer [connect] or [switchRoom] owns the room
+     * by then, and a server that had admitted this participant has been sent a Leave. Cancelling the
+     * calling coroutine therefore suspends it until that rollback is done.
+     *
+     * When the server or the engine ends the session while this is still connecting, this throws a
+     * [RoomException.ConnectException] that tells why. A session that ends while the tracks of
+     * [ConnectOptions.audio] and [ConnectOptions.video] are being published can also let this return
+     * first, followed by [RoomEvent.Disconnected]:
+     * ```
+     * try {
+     *     room.connect(url, token)
+     * } catch (e: RoomException.ConnectException) {
+     *     when (e.reason) {
+     *         DisconnectReason.DUPLICATE_IDENTITY, DisconnectReason.PARTICIPANT_REMOVED -> {} // Do not retry.
+     *         else -> {} // Retrying may help.
+     *     }
+     * }
+     * ```
+     *
      * @param url
      * @param token
      * @param options
      *
      * @throws IllegalStateException when connect is attempted while the room is not disconnected.
+     * @throws RoomException.ConnectException when the connection fails, including when the server or
+     * the engine ends the session before connect returns; [RoomException.ConnectException.reason] then
+     * tells why.
+     * @throws CancellationException when the caller is cancelled, or [disconnect] or [release] is
+     * called before connect returns.
      * @throws Exception when connection fails
      */
     @Throws(Exception::class)
-    suspend fun connect(url: String, token: String, options: ConnectOptions = ConnectOptions()) = coroutineScope {
+    suspend fun connect(url: String, token: String, options: ConnectOptions = ConnectOptions()) = connectImpl(url, token, options)
+
+    /**
+     * The body of [connect]. Returns null, which keeps the `Nothing?` result type of [connect]: code
+     * compiled against it casts the result.
+     */
+    private suspend fun connectImpl(url: String, token: String, options: ConnectOptions): Nothing? {
         if (state != State.DISCONNECTED) {
             throw IllegalStateException("Room.connect attempted while room is not disconnected!")
         }
-        val roomOptions: RoomOptions
-        val connectSessionId: Long
-        stateLock.withLock {
-            if (state != State.DISCONNECTED) {
-                throw IllegalStateException("Room.connect attempted while room is not disconnected!")
-            }
-            cancelAndJoinPreviousScope()
-            clearLeftoverRemoteParticipants()
+        // Set once the attempt is published, so that a setup step failing after that rolls it back.
+        var created: SessionJob? = null
+        val attempt = try {
+            stateLock.withLock {
+                if (state != State.DISCONNECTED) {
+                    throw IllegalStateException("Room.connect attempted while room is not disconnected!")
+                }
+                cancelAndJoinPreviousScope()
+                clearLeftoverRemoteParticipants()
 
-            // Before CONNECTING: whoever sees the new state also sees the new session.
-            sessionId += 1
-            connectSessionId = sessionId
-            state = State.CONNECTING
-            connectOptions = options
+                // Before CONNECTING: whoever sees the new state also sees the new session.
+                sessionId += 1
+                val connectSessionId = sessionId
+                connectOptions = options
 
-            coroutineScope = sdkCoroutineScope("Room", defaultDispatcher)
+                coroutineScope = sdkCoroutineScope("Room", defaultDispatcher)
 
-            roomOptions = getCurrentRoomOptions()
+                val roomOptions = getCurrentRoomOptions()
+                // Started once the lock is released, but published before CONNECTING: a teardown that
+                // sees CONNECTING cancels this attempt, never a previous one, before it can start.
+                val newAttempt = SessionJob(
+                    coroutineScope.launch(ioDispatcher + emptyCoroutineExceptionHandler, start = CoroutineStart.LAZY) {
+                        runConnectAttempt(url, token, options, roomOptions, connectSessionId)
+                    },
+                    connectSessionId,
+                )
+                connectAttemptJob = newAttempt
+                created = newAttempt
+                state = State.CONNECTING
 
-            // Setup local participant.
-            localParticipant.reinitialize(options)
-            setupLocalParticipantEventHandling()
+                // Setup local participant.
+                localParticipant.reinitialize(options)
+                setupLocalParticipantEventHandling()
 
-            if (roomOptions.e2eeOptions != null) {
-                e2eeManager = e2EEManagerFactory.create(roomOptions.e2eeOptions.keyProvider).apply {
-                    setup(this@Room) { event ->
-                        coroutineScope.launch {
-                            emitWhenConnected(event)
+                if (roomOptions.e2eeOptions != null) {
+                    e2eeManager = e2EEManagerFactory.create(roomOptions.e2eeOptions.keyProvider).apply {
+                        setup(this@Room) { event ->
+                            coroutineScope.launch {
+                                emitWhenConnected(event)
+                            }
                         }
                     }
+                    engine.e2EEManager = e2eeManager
                 }
-                engine.e2EEManager = e2eeManager
+                newAttempt
             }
+        } catch (e: Throwable) {
+            // A setup step that failed once the room was CONNECTING, such as the app's audio handler.
+            // The lock's own suspensions all come before the attempt is created.
+            created?.let { rollBackConnect(it, DisconnectReason.JOIN_FAILURE, sendLeave = false) }
+            throw e
+        }
+        return awaitConnectAttempt(attempt)
+    }
+
+    /**
+     * Starts [attempt] and waits for it. When it does not complete, rolls the room back before this
+     * throws.
+     */
+    private suspend fun awaitConnectAttempt(attempt: SessionJob): Nothing? {
+        var failure: Throwable? = null
+        attempt.job.invokeOnCompletion { failure = it }
+        attempt.job.start()
+        try {
+            attempt.job.join()
+        } catch (e: CancellationException) {
+            // join() throws only when this caller is cancelled.
+            rollBackConnect(attempt, DisconnectReason.CLIENT_INITIATED, sendLeave = true)
+            throw e
+        }
+        val error = failure ?: return null
+        val abort = error.findConnectAbort()
+        rollBackConnect(
+            attempt,
+            reason = abort?.reason ?: DisconnectReason.JOIN_FAILURE,
+            // A session the server or the engine ended needs no Leave.
+            sendLeave = abort?.endedByEngine != true,
+        )
+        throw connectFailure(error, abort)
+    }
+
+    /**
+     * The connection attempt of [connect]: joins the session, then publishes what [options] asks for.
+     */
+    private suspend fun CoroutineScope.runConnectAttempt(
+        url: String,
+        token: String,
+        options: ConnectOptions,
+        roomOptions: RoomOptions,
+        connectSessionId: Long,
+    ) {
+        if (audioProcessingController is AuthedAudioProcessingController) {
+            audioProcessingController.authenticate(url, token)
         }
 
-        // Use an empty coroutineExceptionHandler since we want to
-        // rethrow all throwables from the connect job.
-        val emptyCoroutineExceptionHandler = CoroutineExceptionHandler { _, _ -> }
-        val connectJob = coroutineScope.launch(
-            ioDispatcher + emptyCoroutineExceptionHandler,
-        ) {
-            if (audioProcessingController is AuthedAudioProcessingController) {
-                audioProcessingController.authenticate(url, token)
-            }
-
-            // Don't use URL equals.
-            if (regionUrlProvider?.serverUrl.toString() != url) {
-                regionUrl = null
-                regionUrlProvider = null
-            }
-
-            val urlObj = URI(url)
-            if (urlObj.isLKCloud()) {
-                if (regionUrlProvider == null) {
-                    regionUrlProvider = regionUrlProviderFactory.create(urlObj, token)
-                } else {
-                    regionUrlProvider?.token = token
-                }
-
-                // trigger the first fetch without waiting for a response
-                // if initial connection fails, this will speed up picking regional url
-                // on subsequent runs
-                launch {
-                    try {
-                        regionUrlProvider?.fetchRegionSettings()
-                    } catch (e: Exception) {
-                        e.rethrowIfCancellationSignal()
-                        LKLog.w(e) { "could not fetch region settings" }
-                    }
-                }
-            }
-
-            var nextUrl: String? = regionUrl ?: url
+        // Don't use URL equals.
+        if (regionUrlProvider?.serverUrl.toString() != url) {
             regionUrl = null
+            regionUrlProvider = null
+        }
 
-            while (nextUrl != null) {
-                val connectUrl = nextUrl
-                nextUrl = null
+        val urlObj = URI(url)
+        if (urlObj.isLKCloud()) {
+            if (regionUrlProvider == null) {
+                regionUrlProvider = regionUrlProviderFactory.create(urlObj, token)
+            } else {
+                regionUrlProvider?.token = token
+            }
+
+            // trigger the first fetch without waiting for a response
+            // if initial connection fails, this will speed up picking regional url
+            // on subsequent runs
+            launch {
                 try {
-                    engine.regionUrlProvider = regionUrlProvider
-                    engine.join(connectUrl, token, options, roomOptions, ownerSessionId = connectSessionId)
+                    regionUrlProvider?.fetchRegionSettings()
                 } catch (e: Exception) {
                     e.rethrowIfCancellationSignal()
-
-                    nextUrl = regionUrlProvider?.getNextBestRegionUrl()
-                    if (nextUrl != null) {
-                        LKLog.d(e) { "Connection to $connectUrl failed, retrying with another region: $nextUrl" }
-                    } else {
-                        throw e // rethrow since no more regions to try.
-                    }
+                    LKLog.w(e) { "could not fetch region settings" }
                 }
-            }
-
-            ensureActive()
-            networkCallbackManager.registerCallback()
-            // Audio and video publishes are independent; run them concurrently so
-            // neither's signal round-trip delays the other. Each goes through
-            // setMicrophoneEnabled/setCameraEnabled rather than publishing directly,
-            // so it serializes on the per-source publish lock with any concurrent
-            // enable calls from the app once the room state flips to CONNECTED.
-            coroutineScope {
-                if (options.audio) {
-                    launch {
-                        var cancelPreconnect: (() -> Unit)? = null
-
-                        if (audioTrackPublishDefaults.preconnect) {
-                            cancelPreconnect = startPreconnectAudioJob(roomScope = this@Room.coroutineScope)
-                        }
-                        if (!localParticipant.setMicrophoneEnabled(true)) {
-                            cancelPreconnect?.invoke()
-                        }
-                    }
-                }
-                if (options.video) {
-                    launch {
-                        localParticipant.setCameraEnabled(true)
-                    }
-                }
-            }
-
-            startMetricsCollection()
-        }
-
-        connectAttemptJob = SessionJob(connectJob, connectSessionId)
-
-        val outerHandler = coroutineContext.job.invokeOnCompletion { cause ->
-            // Cancel connect job if invoking coroutine is cancelled.
-            if (cause is CancellationException) {
-                connectJob.cancel(cause)
             }
         }
 
-        var error: Throwable? = null
-        connectJob.invokeOnCompletion { cause ->
-            outerHandler.dispose()
-            error = cause
-        }
-        connectJob.join()
+        var nextUrl: String? = regionUrl ?: url
+        regionUrl = null
 
-        error?.let {
-            if (it !is CancellationException) {
-                // Only this attempt's session: a newer one may have started meanwhile.
-                handleDisconnect(DisconnectReason.JOIN_FAILURE, targetSessionId = connectSessionId)
+        while (nextUrl != null) {
+            val connectUrl = nextUrl
+            nextUrl = null
+            try {
+                engine.regionUrlProvider = regionUrlProvider
+                engine.join(connectUrl, token, options, roomOptions, ownerSessionId = connectSessionId)
+            } catch (e: Exception) {
+                e.rethrowIfCancellationSignal()
+
+                nextUrl = regionUrlProvider?.getNextBestRegionUrl()
+                if (nextUrl != null) {
+                    LKLog.d(e) { "Connection to $connectUrl failed, retrying with another region: $nextUrl" }
+                } else {
+                    throw e // rethrow since no more regions to try.
+                }
             }
-            throw it
+        }
+
+        ensureActive()
+        networkCallbackManager.registerCallback()
+        // Audio and video publishes are independent; run them concurrently so
+        // neither's signal round-trip delays the other. Each goes through
+        // setMicrophoneEnabled/setCameraEnabled rather than publishing directly,
+        // so it serializes on the per-source publish lock with any concurrent
+        // enable calls from the app once the room state flips to CONNECTED.
+        coroutineScope {
+            if (options.audio) {
+                launch {
+                    var cancelPreconnect: (() -> Unit)? = null
+
+                    if (audioTrackPublishDefaults.preconnect) {
+                        cancelPreconnect = startPreconnectAudioJob(roomScope = this@Room.coroutineScope)
+                    }
+                    if (!localParticipant.setMicrophoneEnabled(true)) {
+                        cancelPreconnect?.invoke()
+                    }
+                }
+            }
+            if (options.video) {
+                launch {
+                    localParticipant.setCameraEnabled(true)
+                }
+            }
+        }
+
+        startMetricsCollection()
+    }
+
+    /**
+     * Rolls the room back from [attempt], which [connect] will not complete, and returns once that is
+     * done, here or by a teardown already under way. Leaves the room alone when a newer [connect] or
+     * [switchRoom] owns it by now.
+     */
+    private suspend fun rollBackConnect(attempt: SessionJob, reason: DisconnectReason, sendLeave: Boolean) {
+        // Runs to the end for a cancelled caller, and blocks: off the caller's thread, often the main
+        // thread.
+        withContext(NonCancellable + ioDispatcher) {
+            attempt.job.cancelAndJoin()
+            handleDisconnect(reason, targetSessionId = attempt.sessionId, sendLeave = sendLeave)
+            // handleDisconnect returns at once where it may not wait for a teardown another thread runs.
+            // Waiting for the lock by suspending never holds up a thread that teardown needs.
+            try {
+                withDeadline(teardownWaitTimeout) {
+                    stateLock.withLock { }
+                }
+            } catch (e: TimeoutException) {
+                LKLog.w(e) { "The teardown after an abandoned connection attempt is taking long; returning anyway." }
+            }
+        }
+    }
+
+    /**
+     * What [connect] throws for the attempt that ended with [error], which [abort] cancelled when set.
+     */
+    private suspend fun connectFailure(error: Throwable, abort: ConnectAbortedException?): Throwable = when {
+        // `abort != null &&` rather than `abort?.endedByEngine == true`, so that the smart cast holds.
+        abort != null && abort.endedByEngine -> {
+            // A caller cancelled meanwhile gets its own cancellation, not a failure that fails its parent.
+            currentCoroutineContext().ensureActive()
+            RoomException.ConnectException("The session ended while connecting: ${abort.reason}", error, abort.reason)
+        }
+        // disconnect() or release(): a cancellation, as always. Any other failure: as it is.
+        abort != null || error !is CancellationException -> error
+        else -> {
+            // Cancelled by nobody the caller knows of: never let that pass for its own cancellation.
+            currentCoroutineContext().ensureActive()
+            RoomException.ConnectException("The connection attempt was interrupted.", error)
         }
     }
 
@@ -807,6 +907,9 @@ constructor(
 
     /** A connect or switch attempt, with the session it is for. */
     private class SessionJob(val job: Job, val sessionId: Long)
+
+    /** A connection attempt's failure goes to [connect] alone, which rethrows it. */
+    private val emptyCoroutineExceptionHandler = CoroutineExceptionHandler { _, _ -> }
 
     /** The latest switch attempt; replaced by the next switch. */
     @Volatile
@@ -912,16 +1015,18 @@ constructor(
             // Before SWITCHING, so RoomSwitching and everything after belong to the new session.
             sessionId += 1
             val switchSessionId = sessionId
-            state = State.SWITCHING
-            pendingSwitch = true
-            eventBus.postEvent(RoomEvent.RoomSwitching(this), coroutineScope)
-
-            job = coroutineScope.async(ioDispatcher) {
+            // Started once the lock is released, but published before SWITCHING: a teardown that sees
+            // SWITCHING cancels this switch, never a previous one, before it can start.
+            job = coroutineScope.async(ioDispatcher, start = CoroutineStart.LAZY) {
                 switchRoomImpl(url, token, coroutineContext.job, switchSessionId)
             }
             switchAttemptJob = SessionJob(job, switchSessionId)
+            state = State.SWITCHING
+            pendingSwitch = true
+            eventBus.postEvent(RoomEvent.RoomSwitching(this), coroutineScope)
         }
 
+        job.start()
         return try {
             job.await()
             Result.success(Unit)
@@ -1472,11 +1577,17 @@ constructor(
      *
      * @param expectedSwitchJob set by a switch attempt ending in failure, which must not tear down
      * the room once a newer switch replaced it.
+     * @param endedByEngine the server or the engine ended the session: a [connect] still in progress
+     * fails with [reason] instead of ending as a cancellation.
+     * @param sendLeave tells the server, when the engine closes the session, that this participant
+     * leaves: for a session it may have admitted that nobody has told yet.
      */
     private fun handleDisconnect(
         reason: DisconnectReason,
         targetSessionId: Long? = null,
         expectedSwitchJob: Job? = null,
+        endedByEngine: Boolean = false,
+        sendLeave: Boolean = false,
     ) {
         if (engine.holdsSessionLifecycleLock) {
             // App code that the engine runs inline while it closes the session: that close reports
@@ -1494,7 +1605,7 @@ constructor(
         var interruptedMeanwhile = false
         try {
             runBlocking {
-                tearDownWhenCurrent(reason, targetSessionId, expectedSwitchJob)
+                tearDownWhenCurrent(reason, targetSessionId, expectedSwitchJob, endedByEngine, sendLeave)
             }
         } catch (e: InterruptedException) {
             interruptedMeanwhile = true
@@ -1517,15 +1628,17 @@ constructor(
         reason: DisconnectReason,
         targetSessionId: Long?,
         expectedSwitchJob: Job?,
+        endedByEngine: Boolean,
+        sendLeave: Boolean,
     ) {
         var round = 1
         while (true) {
             if (expectedSwitchJob == null) {
-                cancelAndJoinInFlight(targetSessionId)
+                cancelAndJoinInFlight(reason, targetSessionId, endedByEngine)
             }
             beforeTeardownLock?.invoke()
             val lastRound = round >= MAX_TEARDOWN_ROUNDS
-            if (!tearDownIfCurrent(reason, targetSessionId, expectedSwitchJob, lastRound)) {
+            if (!tearDownIfCurrent(reason, targetSessionId, expectedSwitchJob, lastRound, sendLeave)) {
                 break
             }
             round++
@@ -1536,8 +1649,11 @@ constructor(
      * Cancels and joins the switch and connect attempts of [targetSessionId] (any, when null).
      * Never under [stateLock]: a caller that is resumed inline from an attempt's completion may
      * need that lock to unwind.
+     *
+     * A connect attempt is cancelled with a [ConnectAbortedException] for [reason], so that [connect]
+     * rolls back with it and, when [endedByEngine], fails with it.
      */
-    private suspend fun cancelAndJoinInFlight(targetSessionId: Long?) {
+    private suspend fun cancelAndJoinInFlight(reason: DisconnectReason, targetSessionId: Long?, endedByEngine: Boolean) {
         // Abort any in-flight switch before tearing down, outside the state
         // lock: the aborted switch's own failure recovery re-enters here and
         // needs the lock to run to completion.
@@ -1568,7 +1684,7 @@ constructor(
         // close below would otherwise build a live session on a disconnected room.
         // Same invariant as above: never reached from the connect job's own stack.
         connectAttemptJob?.takeIf { targetSessionId == null || it.sessionId == targetSessionId }?.job?.let {
-            it.cancel()
+            it.cancel(ConnectAbortedException(reason, endedByEngine))
             it.join()
         }
     }
@@ -1585,6 +1701,7 @@ constructor(
         targetSessionId: Long?,
         expectedSwitchJob: Job?,
         lastRound: Boolean,
+        sendLeave: Boolean,
     ): Boolean = stateLock.withLock {
         if (state == State.DISCONNECTED || isStale(targetSessionId)) {
             return@withLock false
@@ -1601,7 +1718,7 @@ constructor(
         }
         // Runs to the end even if the waiting thread is interrupted meanwhile.
         withContext(NonCancellable) {
-            tearDownLocked(reason)
+            tearDownLocked(reason, sendLeave)
         }
         false
     }
@@ -1615,7 +1732,7 @@ constructor(
      * The teardown itself, under [stateLock], on the thread of [handleDisconnect]'s runBlocking. Each
      * step is contained, so that one that fails cannot skip the ones after it.
      */
-    private suspend fun tearDownLocked(reason: DisconnectReason) {
+    private suspend fun tearDownLocked(reason: DisconnectReason, sendLeave: Boolean) {
         val teardown = Teardown(sessionId)
         // Published before DISCONNECTED: whoever sees that state also sees the teardown.
         activeTeardown = teardown
@@ -1637,7 +1754,7 @@ constructor(
             e2eeManager = null
             runContained("clean up remote participants") { cleanupRemoteParticipantsAndRoomInfo() }
             runContained("fail pending RPCs") { localParticipant.failAllPendingRpcs() }
-            runContained("close the engine") { engine.close() }
+            runContained("close the engine") { engine.close(sendLeave = sendLeave) }
             runContained("clean up local tracks") { localParticipant.cleanup() }
             runContained("dispose the local participant") { localParticipant.dispose() }
         } finally {
@@ -2248,7 +2365,7 @@ constructor(
     override fun onEngineDisconnected(reason: DisconnectReason, sessionId: Long?) {
         LKLog.v { "engine did disconnect: $reason, session $sessionId" }
         // Targeted: a late report of an ended session must leave the next one alone.
-        handleDisconnect(reason, targetSessionId = sessionId)
+        handleDisconnect(reason, targetSessionId = sessionId, endedByEngine = true)
     }
 
     /**
@@ -2457,9 +2574,42 @@ constructor(
 
 sealed class RoomException(message: String? = null, cause: Throwable? = null) :
     Exception(message, cause) {
-    class ConnectException(message: String? = null, cause: Throwable? = null) :
-        RoomException(message, cause)
+    /**
+     * The room could not connect.
+     *
+     * @property reason why the server or the engine ended the session while [Room.connect] was still
+     * in progress, when that is what failed it; null for any other failure.
+     */
+    class ConnectException internal constructor(
+        message: String?,
+        cause: Throwable?,
+        val reason: DisconnectReason?,
+    ) : RoomException(message, cause) {
+        /**
+         * A connection failure that has no [reason].
+         */
+        @JvmOverloads
+        constructor(message: String? = null, cause: Throwable? = null) : this(message, cause, null)
+    }
 }
+
+/**
+ * Cancels a [Room.connect] attempt on behalf of a teardown that its caller did not start: [Room.disconnect]
+ * or [Room.release], a server Leave, a reconnect that gave up, an internal failure. The attempt is rolled
+ * back with [reason]. When the server or the engine ended the session ([endedByEngine]), connect fails
+ * with that reason instead of ending as a cancellation.
+ */
+private class ConnectAbortedException(
+    val reason: DisconnectReason,
+    val endedByEngine: Boolean,
+) : CancellationException("Connect aborted: $reason")
+
+/** The [ConnectAbortedException] that this is, or that caused it. */
+private fun Throwable.findConnectAbort(): ConnectAbortedException? =
+    generateSequence(this) { it.cause }
+        .take(MAX_CAUSE_DEPTH)
+        .filterIsInstance<ConnectAbortedException>()
+        .firstOrNull()
 
 internal fun unpackStreamId(packed: String): Pair<String, String?> {
     val parts = packed.split('|')
@@ -2483,3 +2633,6 @@ private const val MAX_TEARDOWN_ROUNDS = 3
 
 /** Where a teardown or release step that failed is reported. */
 private const val TEARDOWN_FAILURE_SITE = "Room.teardown"
+
+/** How far down a chain of causes to look for a [ConnectAbortedException]; guards against cycles. */
+private const val MAX_CAUSE_DEPTH = 8

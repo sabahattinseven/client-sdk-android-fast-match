@@ -16,20 +16,28 @@
 
 package io.livekit.android.room
 
+import android.Manifest
+import android.app.Application
+import io.livekit.android.ConnectOptions
 import io.livekit.android.events.DisconnectReason
 import io.livekit.android.events.RoomEvent
+import io.livekit.android.room.track.Track
 import io.livekit.android.test.MockE2ETest
 import io.livekit.android.test.events.EventCollector
 import io.livekit.android.test.mock.TestData
+import io.livekit.android.test.util.publishLockForTest
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.withContext
 import livekit.org.webrtc.PeerConnection
 import org.junit.Assert.assertEquals
@@ -38,6 +46,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
 import kotlin.concurrent.thread
 
 /**
@@ -167,6 +176,101 @@ class EngineFailureMockE2ETest : MockE2ETest() {
         assertTrue(engine.isClosed)
         assertFalse(engine.close())
         expectFailures("RTCEngine" to failure)
+    }
+
+    /**
+     * A session that ends after an internal failure tells the server, so that the other participants
+     * see this one leave now instead of a frozen participant until the server times it out. The server's
+     * answer to that Leave ends nothing more.
+     */
+    @Test
+    fun failureEndingASessionSendsALeave() = runTest {
+        connect()
+        val engine = component.rtcEngine()
+        val reports = recordEngineReports(engine)
+        val socket = wsFactory.ws
+        val collector = EventCollector(room.events, coroutineRule.scope)
+        val failure = IllegalStateException("Engine work failed")
+
+        failIn(engine.sessionScopeForTest(), failure)
+
+        assertTrue("No Leave was sent.", socket.sentSignalRequests().any { it.hasLeave() })
+        assertEquals(listOf(DisconnectReason.UNKNOWN_REASON), collector.stopCollecting().disconnectReasons())
+        assertEquals(DisconnectReason.UNKNOWN_REASON, synchronized(reports) { reports.single() }.reason)
+        assertTrue(engine.isClosed)
+        expectFailures("RTCEngine" to failure)
+    }
+
+    /**
+     * Starts a connect that publishes the microphone, and returns once its join has opened the session
+     * while connect() still runs.
+     *
+     * @return what connect() throws, or null once it returns.
+     */
+    private suspend fun TestScope.connectWithMicrophoneInFlight(): Deferred<Throwable?> {
+        val outcome = async {
+            runCatching { room.connect(TestData.EXAMPLE_URL, "token", ConnectOptions(audio = true)) }.exceptionOrNull()
+        }
+        prepareSignal()
+        runCurrent()
+        assertFalse("The join did not open the session.", component.rtcEngine().isClosed)
+        assertTrue("connect() returned.", outcome.isActive)
+        return outcome
+    }
+
+    /**
+     * An internal failure that ends the session while connect() waits for the server to confirm its
+     * microphone ends the room once, with UNKNOWN_REASON. The engine aborts that publish before it ends
+     * the session, so connect() may return first; it never ends as a cancellation the caller did not
+     * cause.
+     */
+    @Test
+    fun engineFailureDuringConnectFailsConnect() = runTest {
+        Shadows.shadowOf(context as Application).grantPermissions(Manifest.permission.RECORD_AUDIO)
+        // Never confirmed: the microphone publish stays in flight.
+        wsFactory.registerSignalRequestHandler { it.hasAddTrack() }
+        val collector = EventCollector(room.events, coroutineRule.scope)
+        val outcome = connectWithMicrophoneInFlight()
+        val failure = IllegalStateException("Engine work failed")
+
+        failIn(component.rtcEngine().sessionScopeForTest(), failure)
+        val error = outcome.await()
+
+        assertTrue(
+            "Expected a return or a ConnectException(UNKNOWN_REASON), got $error",
+            error == null || (error is RoomException.ConnectException && error.reason == DisconnectReason.UNKNOWN_REASON),
+        )
+        assertEquals(Room.State.DISCONNECTED, room.state)
+        assertEquals(listOf(DisconnectReason.UNKNOWN_REASON), collector.stopCollecting().disconnectReasons())
+        expectFailures("RTCEngine" to failure)
+    }
+
+    /**
+     * The same failure while connect() has not got to publishing yet fails connect() with
+     * UNKNOWN_REASON.
+     */
+    @Test
+    fun engineFailureBeforeConnectPublishesFailsConnect() = runTest {
+        // connect()'s microphone publish waits for this lock, before it creates or publishes anything.
+        val microphone = room.localParticipant.publishLockForTest(Track.Source.MICROPHONE)
+        microphone.lock()
+        try {
+            val collector = EventCollector(room.events, coroutineRule.scope)
+            val outcome = connectWithMicrophoneInFlight()
+            val failure = IllegalStateException("Engine work failed")
+
+            failIn(component.rtcEngine().sessionScopeForTest(), failure)
+            val error = outcome.await()
+
+            assertTrue("Expected a ConnectException, got $error", error is RoomException.ConnectException)
+            assertEquals(DisconnectReason.UNKNOWN_REASON, (error as RoomException.ConnectException).reason)
+            assertEquals(Room.State.DISCONNECTED, room.state)
+            assertTrue(component.rtcEngine().isClosed)
+            assertEquals(listOf(DisconnectReason.UNKNOWN_REASON), collector.stopCollecting().disconnectReasons())
+            expectFailures("RTCEngine" to failure)
+        } finally {
+            microphone.unlock()
+        }
     }
 
     /**

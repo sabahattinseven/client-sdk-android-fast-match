@@ -21,8 +21,10 @@ import io.livekit.android.room.RTCEngine
 import io.livekit.android.room.SignalClient
 import io.livekit.android.room.participant.LocalParticipant
 import io.livekit.android.room.track.LocalTrackPublication
+import io.livekit.android.room.track.Track
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.sync.Mutex
 import livekit.LivekitRtc
 import org.junit.Assert.fail
 import java.util.concurrent.TimeUnit
@@ -49,6 +51,14 @@ fun SignalClient.queuedRequestsForTest(): List<LivekitRtc.SignalRequest> =
 fun LocalParticipant.parkedRepublishesForTest(): List<LocalTrackPublication>? =
     (readPrivateField(LocalParticipant::class.java, "republishes") as List<*>?)
         ?.map { it as LocalTrackPublication }
+
+/**
+ * The lock that enabling or disabling [source] holds ([LocalParticipant.setMicrophoneEnabled] for the
+ * microphone). Held by a test, it parks such a call, and the publish of a connect's
+ * `ConnectOptions.audio`/`video`, before it creates or publishes anything.
+ */
+fun LocalParticipant.publishLockForTest(source: Track.Source): Mutex =
+    checkNotNull((readPrivateField(LocalParticipant::class.java, "sourcePubLocks") as Map<*, *>)[source]) as Mutex
 
 /**
  * The reconnect job while one is registered.
