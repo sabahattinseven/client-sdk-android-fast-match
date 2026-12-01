@@ -73,6 +73,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.LockSupport
 import kotlin.concurrent.thread
 import kotlin.time.Duration
 
@@ -86,22 +87,25 @@ import kotlin.time.Duration
 class ReconnectTeardownMockE2ETest : MockE2ETest() {
 
     /**
-     * A full reconnect whose republish is starting the microphone.
+     * A full reconnect whose republish is held on the reconnect job's thread.
      */
     private class ParkedRepublish(
         val job: Job,
         val jobThread: Thread,
         val runner: Thread,
-        val releasePrewarm: CountDownLatch,
+        val release: CountDownLatch,
         val track: LocalAudioTrack,
     )
 
     /**
-     * Runs a full reconnect up to the republish of a retained microphone track, and parks it in the
-     * recorder start: the reconnect job then runs on [ParkedRepublish.runner], inside the recorder
-     * lock, until [ParkedRepublish.releasePrewarm] opens.
+     * Runs a full reconnect up to the republish of a retained microphone track, and parks the
+     * republish where [installPark] arms the park it is given: the reconnect job then runs on
+     * [ParkedRepublish.runner] and waits there until [ParkedRepublish.release] opens.
      */
-    private suspend fun TestScope.parkFullReconnectInRecorderStart(): ParkedRepublish {
+    private suspend fun TestScope.parkFullReconnectRepublish(
+        where: String,
+        installPark: (park: () -> Unit) -> Unit,
+    ): ParkedRepublish {
         room.keepLocalMediaOnDisconnect = true
         room.setReconnectionType(ReconnectType.FORCE_FULL_RECONNECT)
         connect()
@@ -116,12 +120,10 @@ class ReconnectTeardownMockE2ETest : MockE2ETest() {
         // subscriber connects last and resumes the job on the runner.
         getPublisherPeerConnection().moveToIceConnectionState(PeerConnection.IceConnectionState.CONNECTED)
 
-        val recorder = component.audioRecordPrewarmer()
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
         val jobThread = AtomicReference<Thread>()
-        recorder.onPrewarm = {
-            recorder.onPrewarm = null
+        installPark {
             jobThread.set(Thread.currentThread())
             entered.countDown()
             release.await(10, TimeUnit.SECONDS)
@@ -129,10 +131,53 @@ class ReconnectTeardownMockE2ETest : MockE2ETest() {
         // The subscriber answers the server's offer and connects, which resumes the job here. Only
         // the offer: by the time it returns, a close may have released the subscriber.
         val runner = thread(name = "reconnect-runner") { simulateMessageFromServer(TestData.OFFER) }
-        assertTrue("The republish never started the recorder.", entered.await(5, TimeUnit.SECONDS))
+        assertTrue("The republish never reached $where.", entered.await(5, TimeUnit.SECONDS))
         assertSame(runner, jobThread.get())
         val job = checkNotNull(component.rtcEngine().reconnectingJobForTest())
         return ParkedRepublish(job, jobThread.get(), runner, release, track)
+    }
+
+    /**
+     * [parkFullReconnectRepublish], parked in the recorder start, inside the recorder lock.
+     */
+    private suspend fun TestScope.parkFullReconnectInRecorderStart(): ParkedRepublish =
+        parkFullReconnectRepublish("the recorder start") { park ->
+            val recorder = component.audioRecordPrewarmer()
+            recorder.onPrewarm = {
+                recorder.onPrewarm = null
+                park()
+            }
+        }
+
+    /**
+     * [parkFullReconnectRepublish], parked right after the republish added its sender to the new
+     * publisher. The server never answers its AddTrack, which is still pending then.
+     */
+    private suspend fun TestScope.parkFullReconnectWithItsSenderAdded(): ParkedRepublish =
+        parkFullReconnectRepublish("its sender") { park ->
+            wsFactory.registerSignalRequestHandler { it.hasAddTrack() }
+            val publisher = getPublisherPeerConnection()
+            publisher.onTransceiverAdded = {
+                publisher.onTransceiverAdded = null
+                park()
+            }
+        }
+
+    /**
+     * Whether [thread] is parked in close()'s wait for the session's coroutines, the reconnect job
+     * among them, before close() releases anything. That wait suspends inside the runBlocking that
+     * close() runs itself, so close() is the innermost SDK frame on the stack, below the park.
+     */
+    private fun isWaitingForTheSessionCoroutines(thread: Thread): Boolean {
+        val frames = thread.stackTrace
+        val innermostSdkFrame = frames.indexOfFirst { it.className.startsWith("io.livekit.") }
+        if (innermostSdkFrame < 0) {
+            return false
+        }
+        val frame = frames[innermostSdkFrame]
+        return frame.className == RTCEngine::class.java.name &&
+            frame.methodName.startsWith("closeSession") &&
+            frames.take(innermostSdkFrame).any { it.className == LockSupport::class.java.name }
     }
 
     private fun policy(nextRetryDelay: (ReconnectContext) -> Duration?) = object : ReconnectPolicy {
@@ -189,20 +234,23 @@ class ReconnectTeardownMockE2ETest : MockE2ETest() {
 
     /**
      * close() waits for the reconnect job before it touches the transport, so a republish still
-     * running cannot carry on into the teardown. Once the job has unwound, close() finishes at once.
+     * running cannot carry on into the teardown. The republish here has added its sender to the new
+     * publisher and waits for the server. close() ended the signal session before it waited, so the
+     * republish, as it unwinds, leaves that doomed publisher alone.
      */
     @Test
     fun closeWaitsForTheReconnectJobBeforeTearingDown() = runTest {
-        val parked = parkFullReconnectInRecorderStart()
+        val parked = parkFullReconnectWithItsSenderAdded()
         val engine = component.rtcEngine()
         val publisher = getPublisherPeerConnection()
+        assertEquals("The republish has not added its sender.", 1, publisher.transceivers.size)
         val closed = AtomicReference<Boolean>()
         val closer = thread(name = "closer") { closed.set(engine.close()) }
         try {
-            Thread.sleep(300)
+            awaitBounded(message = "close() waiting for the reconnect job") { isWaitingForTheSessionCoroutines(closer) }
             assertNotNull("close() tore the transport down under the reconnect job", engine.publisher)
         } finally {
-            parked.releasePrewarm.countDown()
+            parked.release.countDown()
         }
         closer.join(5_000)
         parked.runner.join(5_000)
@@ -219,8 +267,8 @@ class ReconnectTeardownMockE2ETest : MockE2ETest() {
     /**
      * Crash B with the real reconnect job. close() gives up waiting for the job after its bound,
      * disposes the transport and waits for the recorder lock, which the republish holds while it
-     * starts the microphone. Once the start returns, the republish ends as a cancellation and its
-     * publication stays parked.
+     * starts the microphone. Once the start returns, the republish ends as a cancellation, without
+     * reporting a failure, and its publication stays parked.
      */
     @Test
     fun closeDuringRepublishAcquireEndsAsCancellation() = runTest {
@@ -228,6 +276,7 @@ class ReconnectTeardownMockE2ETest : MockE2ETest() {
         val engine = component.rtcEngine()
         val recorder = component.audioRecordPrewarmer()
         val gateLock = component.audioRecorderGate().lockForTest()
+        val events = EventCollector(room.localParticipant.events, coroutineRule.scope)
         val stopEntered = CountDownLatch(1)
         val releaseStop = CountDownLatch(1)
         val startedAt = System.nanoTime()
@@ -246,7 +295,7 @@ class ReconnectTeardownMockE2ETest : MockE2ETest() {
                 }
             }
         } finally {
-            parked.releasePrewarm.countDown()
+            parked.release.countDown()
         }
         try {
             assertTrue("close() never stopped the recorder.", stopEntered.await(5, TimeUnit.SECONDS))
@@ -262,6 +311,11 @@ class ReconnectTeardownMockE2ETest : MockE2ETest() {
         assertFalse(parked.runner.isAlive)
         assertEquals(emptyList<Throwable>(), uncaughtRule.uncaught)
         assertTrue(parked.job.isCancelled)
+        // A republish that was refused, or failed and was contained, reports the track.
+        val failures = events.stopCollecting()
+            .filterIsInstance<ParticipantEvent.LocalTrackPublicationFailed>()
+            .filter { it.track === parked.track }
+        assertTrue("The republish did not end as a cancellation: ${failures.map { it.e }}", failures.isEmpty())
         assertEquals(listOf(parked.track), room.localParticipant.parkedRepublishesForTest()?.map { it.track })
     }
 
@@ -293,7 +347,10 @@ class ReconnectTeardownMockE2ETest : MockE2ETest() {
                 val startedAt = System.nanoTime()
                 closed.set(engine.close())
                 closeMs.set(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt))
-            }.also { Thread.sleep(100) }
+            }.also {
+                // Marked closed under the session lock, which the close keeps while it waits for the job.
+                awaitBounded(message = "The close beginning") { engine.isClosed }
+            }
         } finally {
             releasePolicy.countDown()
         }
@@ -330,7 +387,8 @@ class ReconnectTeardownMockE2ETest : MockE2ETest() {
         assertEquals(listOf(DisconnectReason.UNKNOWN_REASON), collector.stopCollecting().disconnectReasons())
         assertEquals(Room.State.DISCONNECTED, room.state)
         assertFalse(component.rtcEngine().close())
-        assertTrue("The give-up took ${elapsedMs.get()} ms", elapsedMs.get() in 0 until 500)
+        // Waiting for itself, it would take the 1 s bound of close()'s wait.
+        assertTrue("The give-up took ${elapsedMs.get()} ms", elapsedMs.get() in 0 until 900)
     }
 
     /**

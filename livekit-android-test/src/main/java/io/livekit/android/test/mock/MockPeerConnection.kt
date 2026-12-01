@@ -67,6 +67,13 @@ class MockPeerConnection(
     @Volatile
     var addTransceiverError: Throwable? = null
 
+    /**
+     * Runs on the calling thread once one of the `addTransceiver(track, …)` overloads has added its
+     * transceiver, before it returns it.
+     */
+    @Volatile
+    var onTransceiverAdded: ((RtpTransceiver) -> Unit)? = null
+
     /** How many times [removeTrack] was called. */
     val removeTrackCount = AtomicInteger()
 
@@ -217,6 +224,7 @@ class MockPeerConnection(
         addTransceiverError?.let { throw it }
         val transceiver = MockRtpTransceiver.create(track, RtpTransceiver.RtpTransceiverInit())
         transceivers.add(transceiver)
+        onTransceiverAdded?.invoke(transceiver)
         return transceiver
     }
 
@@ -227,6 +235,7 @@ class MockPeerConnection(
         addTransceiverError?.let { throw it }
         val transceiver = MockRtpTransceiver.create(track, init ?: RtpTransceiver.RtpTransceiverInit())
         transceivers.add(transceiver)
+        onTransceiverAdded?.invoke(transceiver)
         return transceiver
     }
 

@@ -31,7 +31,6 @@ import io.livekit.android.test.mock.MockDataChannel
 import io.livekit.android.test.mock.MockPeerConnection
 import io.livekit.android.test.mock.SignalRequestHandler
 import io.livekit.android.test.mock.TestData
-import io.livekit.android.test.util.awaitBounded
 import io.livekit.android.test.util.queuedRequestsForTest
 import io.livekit.android.test.util.toPBByteString
 import io.livekit.android.util.LKLog
@@ -66,6 +65,9 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
@@ -158,19 +160,44 @@ class RTCEngineMockE2ETest : MockE2ETest() {
         // room has gone DISCONNECTED.
         wsFactory.registerSignalRequestHandler { request -> request.hasLeave() }
         val subscriber = getSubscriberPeerConnection()
-        subscriber.holdStats = true
-        // Held: close() waits for it before the transport and its listeners go away.
-        rtcEngine.getSubscriberRTCStats { }
+        val room = room
+        val closing = CountDownLatch(1)
+        val releaseClose = CountDownLatch(1)
+        val reopenedBy = Collections.synchronizedList(mutableListOf<String>())
+        rtcEngine.listener = object : RTCEngine.Listener by room {
+            override fun onTransportClosing() {
+                room.onTransportClosing()
+                // Held here, close() still has its transport, and the transport its listeners.
+                closing.countDown()
+                releaseClose.await(10, TimeUnit.SECONDS)
+            }
+
+            override fun onEngineConnected() {
+                reopenedBy.add("onEngineConnected")
+                room.onEngineConnected()
+            }
+
+            override fun onEngineReconnected() {
+                reopenedBy.add("onEngineReconnected")
+                room.onEngineReconnected()
+            }
+        }
 
         val disconnecting = thread(name = "disconnecting") { room.disconnect() }
         try {
-            awaitBounded { rtcEngine.isClosed && room.state == Room.State.DISCONNECTED }
+            assertTrue("close() never stopped the transport's users.", closing.await(5, TimeUnit.SECONDS))
+            assertTrue(rtcEngine.isClosed)
+            assertEquals(Room.State.DISCONNECTED, room.state)
             thread(name = "transport") {
                 subscriber.moveToIceConnectionState(PeerConnection.IceConnectionState.FAILED)
                 subscriber.moveToIceConnectionState(PeerConnection.IceConnectionState.CONNECTED)
             }.join(5_000)
+
+            // Neither the closing engine nor the room took the transitions up.
+            assertEquals(emptyList<String>(), reopenedBy.toList())
+            assertEquals(Room.State.DISCONNECTED, room.state)
         } finally {
-            subscriber.deliverHeldStats()
+            releaseClose.countDown()
         }
         disconnecting.join(5_000)
 

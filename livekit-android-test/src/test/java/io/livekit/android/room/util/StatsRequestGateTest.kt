@@ -17,6 +17,7 @@
 package io.livekit.android.room.util
 
 import io.livekit.android.test.BaseTest
+import io.livekit.android.test.util.awaitBounded
 import io.livekit.android.util.TimeoutException
 import io.livekit.android.util.withDeadline
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -132,7 +133,8 @@ class StatsRequestGateTest : BaseTest() {
         }
 
         start.countDown()
-        Thread.sleep(20)
+        // Requests are being counted when the close comes.
+        awaitBounded(message = "A request counted") { acquired.get() > 0 }
         gate.close()
         closeReturned.set(true)
         runBlocking { withDeadline(5.seconds) { gate.awaitIdle() } }

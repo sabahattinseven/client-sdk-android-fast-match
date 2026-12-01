@@ -38,7 +38,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import livekit.LivekitRtc
-import livekit.org.webrtc.RTCStatsCollectorCallback
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -340,9 +339,13 @@ class RoomTeardownWaitMockE2ETest : MockE2ETest() {
         connect()
         val subscriber = getSubscriberPeerConnection()
         val disposedAtRelease = probePeerConnectionsAtRelease()
-        // The first switch's transport teardown then waits for this stats request (up to its 1 s bound).
-        subscriber.holdStats = true
-        room.getSubscriberRTCStats(RTCStatsCollectorCallback { })
+        // The first switch's transport teardown then waits here, with the publisher released and the
+        // subscriber not yet, for as long as the test needs.
+        val releaseSubscriber = CountDownLatch(1)
+        subscriber.onDispose = {
+            subscriber.onDispose = null
+            releaseSubscriber.await(10, TimeUnit.SECONDS)
+        }
 
         // Started from inside an unconfined event loop, the switch's job is queued until switchRoom
         // waits for it, so it runs outside the room's state lock, as on the IO dispatcher in production.
@@ -369,7 +372,7 @@ class RoomTeardownWaitMockE2ETest : MockE2ETest() {
             )
             second to releasing
         } finally {
-            subscriber.deliverHeldStats()
+            releaseSubscriber.countDown()
         }
         assertTrue(released.await(5, TimeUnit.SECONDS))
         releaser.join(5_000)

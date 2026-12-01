@@ -124,18 +124,25 @@ class RepublishTeardownMockE2ETest : MockE2ETest() {
                 queuedWhileParked = engine.client.queuedRequestsForTest()
             }
         }
+        val outcome = AtomicReference<Throwable>()
         val scope = engineLikeScope()
         try {
             scope.launch {
                 // The launch may run before it returns: take the job from inside.
                 republishJob.set(coroutineContext.job)
-                room.localParticipant.republishTracks()
+                try {
+                    room.localParticipant.republishTracks()
+                } catch (e: CancellationException) {
+                    outcome.set(e)
+                    throw e
+                }
             }.join()
             val closerThread = checkNotNull(closer.get()) { "The republish never started the recorder." }
             closerThread.join(5_000)
 
             assertFalse(closerThread.isAlive)
             assertEquals(emptyList<Throwable>(), uncaught.toList())
+            assertTrue("Expected a cancellation, got ${outcome.get()}", outcome.get() is CancellationException)
             assertEquals(listOf(track), room.localParticipant.parkedRepublishesForTest()?.map { it.track })
             assertTrue(queuedWhileParked!!.none { it.hasAddTrack() && it.addTrack.cid == cid })
         } finally {
