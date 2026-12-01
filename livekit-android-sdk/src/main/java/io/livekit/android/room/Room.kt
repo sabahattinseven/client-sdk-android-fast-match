@@ -21,6 +21,7 @@ package io.livekit.android.room
 import android.content.Context
 import android.net.ConnectivityManager.NetworkCallback
 import android.net.Network
+import android.os.Looper
 import androidx.annotation.VisibleForTesting
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
@@ -37,6 +38,7 @@ import io.livekit.android.audio.AudioSwitchHandler
 import io.livekit.android.audio.AuthedAudioProcessingController
 import io.livekit.android.audio.CommunicationWorkaround
 import io.livekit.android.audio.startPreconnectAudioJob
+import io.livekit.android.coroutines.reportContainedFailure
 import io.livekit.android.coroutines.sdkCoroutineScope
 import io.livekit.android.dagger.InjectionNames
 import io.livekit.android.e2ee.E2EEManager
@@ -84,12 +86,14 @@ import io.livekit.android.util.invoke
 import io.livekit.android.util.rethrowIfCancellationSignal
 import io.livekit.android.util.withDeadline
 import io.livekit.android.webrtc.getFilteredStats
+import io.livekit.android.webrtc.peerconnection.RTC_EXECUTOR_THREADNAME_PREFIX
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
@@ -102,6 +106,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import livekit.LivekitModels
 import livekit.LivekitRtc
@@ -115,6 +120,9 @@ import livekit.org.webrtc.SurfaceViewRenderer
 import livekit.org.webrtc.audio.AudioDeviceModule
 import java.net.URI
 import java.util.Date
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Named
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
@@ -164,7 +172,41 @@ constructor(
 
     private lateinit var coroutineScope: CoroutineScope
     private val eventBus = BroadcastEventBus<RoomEvent>()
+
+    /**
+     * Events about this room, its participants and tracks. See [RoomEvent].
+     *
+     * There is no replay: a collector only receives the events posted after it subscribed, so
+     * start collecting before calling [connect]. Events are delivered asynchronously, on the
+     * collector's own dispatcher, and events of different kinds are not guaranteed to arrive in
+     * the order they happened. The events of a teardown ([RoomEvent.TrackUnsubscribed],
+     * [RoomEvent.TrackUnpublished], [RoomEvent.ParticipantDisconnected] and finally
+     * [RoomEvent.Disconnected]) can arrive after [disconnect] or [release] has returned, and after
+     * the next [connect] has started; [RoomEvent.sessionId] and [sessionId] tell sessions apart.
+     */
     val events = eventBus.readOnly()
+
+    /**
+     * Identifies the current session: 0 until the first [connect], then incremented each time
+     * [connect] or [switchRoom] starts a session, including one that then fails. Reconnecting
+     * keeps it.
+     *
+     * Every [RoomEvent] carries the session it belongs to as [RoomEvent.sessionId]. Since events
+     * are delivered asynchronously, one of a session that has already ended can reach a collector
+     * after the next [connect] or [switchRoom] has started:
+     *
+     * ```
+     * room.events.collect { event ->
+     *     if (event is RoomEvent.Disconnected && event.sessionId != room.sessionId) {
+     *         return@collect // A newer session has started since.
+     *     }
+     *     // ...
+     * }
+     * ```
+     */
+    @Volatile
+    var sessionId: Long = 0L
+        private set
 
     init {
         engine.listener = this
@@ -284,8 +326,10 @@ constructor(
             return
         }
         audioSessionStarted = false
-        audioHandler.stop()
-        communicationWorkaround.stop()
+        // The handler can be the app's own (LiveKitOverrides): one that fails must not keep the
+        // rest of the audio session, the recorder included, running.
+        runContained("stop the audio handler") { audioHandler.stop() }
+        runContained("stop the communication workaround") { communicationWorkaround.stop() }
         recorderGate.requestStop()
     }
 
@@ -565,17 +609,17 @@ constructor(
             throw IllegalStateException("Room.connect attempted while room is not disconnected!")
         }
         val roomOptions: RoomOptions
+        val connectSessionId: Long
         stateLock.withLock {
             if (state != State.DISCONNECTED) {
                 throw IllegalStateException("Room.connect attempted while room is not disconnected!")
             }
-            if (::coroutineScope.isInitialized) {
-                val job = coroutineScope.coroutineContext.job
-                coroutineScope.cancel()
-                job.join()
-            }
+            cancelAndJoinPreviousScope()
             clearLeftoverRemoteParticipants()
 
+            // Before CONNECTING: whoever sees the new state also sees the new session.
+            sessionId += 1
+            connectSessionId = sessionId
             state = State.CONNECTING
             connectOptions = options
 
@@ -644,7 +688,7 @@ constructor(
                 nextUrl = null
                 try {
                     engine.regionUrlProvider = regionUrlProvider
-                    engine.join(connectUrl, token, options, roomOptions)
+                    engine.join(connectUrl, token, options, roomOptions, ownerSessionId = connectSessionId)
                 } catch (e: Exception) {
                     e.rethrowIfCancellationSignal()
 
@@ -687,7 +731,7 @@ constructor(
             startMetricsCollection()
         }
 
-        this@Room.connectJob = connectJob
+        connectAttemptJob = SessionJob(connectJob, connectSessionId)
 
         val outerHandler = coroutineContext.job.invokeOnCompletion { cause ->
             // Cancel connect job if invoking coroutine is cancelled.
@@ -705,27 +749,72 @@ constructor(
 
         error?.let {
             if (it !is CancellationException) {
-                handleDisconnect(DisconnectReason.JOIN_FAILURE)
+                // Only this attempt's session: a newer one may have started meanwhile.
+                handleDisconnect(DisconnectReason.JOIN_FAILURE, targetSessionId = connectSessionId)
             }
             throw it
         }
     }
 
     /**
-     * Disconnect from the room.
+     * Cancels the coroutines of the previous session and waits for them, for a bounded time. Runs
+     * under [stateLock] while the room is [State.DISCONNECTED]. One that does not stop in time, such
+     * as an app's RPC handler, is left behind rather than holding the lock, and with it every later
+     * connect, disconnect and switch.
      */
-    fun disconnect() {
-        if (state == State.DISCONNECTED) {
+    private suspend fun cancelAndJoinPreviousScope() {
+        if (!::coroutineScope.isInitialized) {
             return
         }
-        engine.client.sendLeave()
+        val job = coroutineScope.coroutineContext.job
+        coroutineScope.cancel()
+        try {
+            withDeadline(PREVIOUS_SESSION_JOIN_TIMEOUT) {
+                job.join()
+            }
+        } catch (e: TimeoutException) {
+            LKLog.w(e) { "Work of the previous session did not stop in time; connecting anyway." }
+        }
+    }
+
+    /**
+     * Disconnect from the room.
+     *
+     * Blocks until the session's connection, remote participants and local publications have been
+     * released, typically a few hundred milliseconds, so call it off the main thread. If another
+     * thread is already tearing the session down (after the server ended it, for example), waits for
+     * that teardown to finish, for up to 10 seconds, instead of returning at once. It does not wait
+     * on the main thread, nor when called from a callback that the teardown itself runs.
+     *
+     * The events of the teardown, ending with [RoomEvent.Disconnected], are delivered asynchronously
+     * and can arrive after this returns. See [events].
+     */
+    fun disconnect() {
+        if (engine.holdsSessionLifecycleLock) {
+            // App code that the engine runs inline while it closes the session, such as a publish
+            // it aborts: that close reports the disconnect itself once it is done.
+            LKLog.d { "Not disconnecting from inside an engine close; that close ends the session." }
+            return
+        }
+        if (isTearingDownOrDisconnected()) {
+            awaitTeardown()
+            return
+        }
+        runContained("send leave") { engine.client.sendLeave() }
+        // Untargeted: whatever session is current when the teardown gets the lock.
         handleDisconnect(DisconnectReason.CLIENT_INITIATED)
     }
 
-    private var switchJob: Job? = null
+    /** A connect or switch attempt, with the session it is for. */
+    private class SessionJob(val job: Job, val sessionId: Long)
 
+    /** The latest switch attempt; replaced by the next switch. */
     @Volatile
-    private var connectJob: Job? = null
+    private var switchAttemptJob: SessionJob? = null
+
+    /** The latest connect attempt. */
+    @Volatile
+    private var connectAttemptJob: SessionJob? = null
 
     private var metricsJob: Job? = null
 
@@ -818,16 +907,19 @@ constructor(
             }
             // Abort any in-flight switch. The switchMutex inside the impl guarantees
             // the aborted attempt fully unwinds before the new one proceeds.
-            switchJob?.cancel()
+            switchAttemptJob?.job?.cancel()
             options?.let { connectOptions = it }
+            // Before SWITCHING, so RoomSwitching and everything after belong to the new session.
+            sessionId += 1
+            val switchSessionId = sessionId
             state = State.SWITCHING
             pendingSwitch = true
             eventBus.postEvent(RoomEvent.RoomSwitching(this), coroutineScope)
 
             job = coroutineScope.async(ioDispatcher) {
-                switchRoomImpl(url, token, coroutineContext.job)
+                switchRoomImpl(url, token, coroutineContext.job, switchSessionId)
             }
-            switchJob = job
+            switchAttemptJob = SessionJob(job, switchSessionId)
         }
 
         return try {
@@ -841,7 +933,7 @@ constructor(
         }
     }
 
-    private suspend fun switchRoomImpl(url: String, token: String, myJob: Job) {
+    private suspend fun switchRoomImpl(url: String, token: String, myJob: Job, switchSessionId: Long) {
         switchMutex.withLock {
             try {
                 localParticipant.prepareForFullReconnect()
@@ -860,7 +952,7 @@ constructor(
                 }
 
                 stopMetricsCollection()
-                engine.switchSession(url, token, connectOptions, roomOptions)
+                engine.switchSession(url, token, connectOptions, roomOptions, ownerSessionId = switchSessionId)
                 localParticipant.republishTracks()
                 startMetricsCollection()
             } catch (e: Exception) {
@@ -868,7 +960,7 @@ constructor(
                 // Recovery must happen here in the switch job itself: the caller may
                 // have gone away. Guarded so a switch that was replaced can never
                 // tear down its successor.
-                handleDisconnect(DisconnectReason.JOIN_FAILURE, expectedSwitchJob = myJob)
+                handleDisconnect(DisconnectReason.JOIN_FAILURE, targetSessionId = switchSessionId, expectedSwitchJob = myJob)
                 throw e
             }
         }
@@ -917,20 +1009,67 @@ constructor(
      *
      * Once called, this room object must not be used to connect to a server and a new one
      * must be created.
+     *
+     * Disconnects first, like [disconnect]. The peer connection factory, the audio module and the
+     * other shared resources are released only after that teardown has finished. When this cannot
+     * wait for it (on the main thread, from within the teardown, or after 10 seconds), it returns
+     * and they are released as soon as the teardown completes.
      */
     fun release() {
         keepLocalMediaOnDisconnect = false
+        if (engine.holdsSessionLifecycleLock) {
+            // App code that the engine runs inline while it closes the session: the teardown that
+            // follows that close releases the room once it has finished.
+            LKLog.w { "Room.release() from inside an engine close; releasing once the room has disconnected." }
+            releaseRequested.set(true)
+            activeTeardown?.takeUnless { it.isDone }?.runWhenDone(::releaseResources)
+            return
+        }
         disconnect()
+        val teardown = activeTeardown
+        if (teardown != null && !teardown.isDone) {
+            // Called from inside the teardown, on the main thread, or the teardown is taking too
+            // long: the factory and the audio module must outlive the peer connections it is
+            // still closing.
+            LKLog.w { "Room.release() during a disconnect that is still running; releasing once it has finished." }
+            teardown.runWhenDone(::releaseResources)
+        } else {
+            releaseResources()
+        }
+    }
+
+    /** Set by a [release] that could not run its teardown; the next teardown releases the room. */
+    private val releaseRequested = AtomicBoolean(false)
+
+    private val resourcesReleased = AtomicBoolean(false)
+
+    /**
+     * The shared resources part of [release]. Runs once: a deferred release and a waiting one can
+     * otherwise run it at the same time.
+     */
+    private fun releaseResources() {
+        if (!resourcesReleased.compareAndSet(false, true)) {
+            return
+        }
+        // A session still open by now (a connection attempt that completed after its teardown)
+        // goes down before the local tracks it may still send.
+        runContained("close the engine") { engine.close() }
         // An earlier disconnect that retained local media leaves tracks and the
         // audio session alive. Disposal is idempotent, so always run it rather
         // than branching on a state snapshot that may race a concurrent
         // connect/disconnect.
-        localParticipant.dispose()
-        stopAudioSession()
+        runContained("dispose the local participant") { localParticipant.dispose() }
+        runContained("stop the audio session") { stopAudioSession() }
+        if (engine.hasLiveTransport) {
+            // Peer connections that could not be released may still record and use the factory:
+            // leaking both beats freeing them under live connections.
+            LKLog.e { "Room.release(): peer connections are still up; keeping the recorder and the peer connection factory." }
+            return
+        }
         // The recording thread calls into the native audio module; it must be gone before the
         // module and the peer connection factory are released below.
-        recorderGate.shutdown()
-        closeableManager.close()
+        runContained("shut down the recorder") { recorderGate.shutdown() }
+        runContained("release shared resources") { closeableManager.close() }
     }
 
     /**
@@ -938,22 +1077,12 @@ constructor(
      */
     override fun onJoinResponse(response: LivekitRtc.JoinResponse) {
         LKLog.i { "Connected to server, server version: ${response.serverVersion}, client version: ${Version.CLIENT_VERSION}" }
+        // The session this join is for. One that has ended meanwhile (torn down, or replaced by
+        // a newer connect or switch) must leave the room's state alone.
+        val joinSessionId = sessionId
 
-        if (response.room.sid != null) {
-            sid = Sid(response.room.sid)
-        } else {
-            sid = null
-        }
-        name = response.room.name
-        metadata = response.room.metadata
-
-        if (e2eeManager != null && !response.sifTrailer.isEmpty) {
-            e2eeManager!!.keyProvider().setSifTrailer(response.sifTrailer.toByteArray())
-        }
-
-        if (response.room.activeRecording != isRecording) {
-            isRecording = response.room.activeRecording
-            eventBus.postEvent(RoomEvent.RecordingStatusChanged(this, isRecording), coroutineScope)
+        if (isCurrentSession(joinSessionId)) {
+            applyJoinedRoomInfo(response)
         }
 
         if (!response.hasParticipant()) {
@@ -965,8 +1094,29 @@ constructor(
 
         if (response.otherParticipantsList.isNotEmpty()) {
             response.otherParticipantsList.forEach { info ->
-                getOrCreateRemoteParticipant(Participant.Identity(info.identity), info)
+                getOrCreateRemoteParticipant(Participant.Identity(info.identity), info, joinSessionId)
             }
+        }
+    }
+
+    private fun applyJoinedRoomInfo(response: LivekitRtc.JoinResponse) {
+        if (response.room.sid != null) {
+            sid = Sid(response.room.sid)
+        } else {
+            sid = null
+        }
+        name = response.room.name
+        metadata = response.room.metadata
+
+        // Read once: a teardown on another thread may clear it meanwhile.
+        val e2eeManager = e2eeManager
+        if (e2eeManager != null && !response.sifTrailer.isEmpty) {
+            e2eeManager.keyProvider().setSifTrailer(response.sifTrailer.toByteArray())
+        }
+
+        if (response.room.activeRecording != isRecording) {
+            isRecording = response.room.activeRecording
+            eventBus.postEvent(RoomEvent.RecordingStatusChanged(this, isRecording), coroutineScope)
         }
     }
 
@@ -1126,17 +1276,20 @@ constructor(
     }
 
     /**
-     * @return null once the room is [State.DISCONNECTED]: the teardown writes that state, then removes
-     * every participant it finds under this monitor, so a participant created afterwards would outlive
-     * the session.
+     * @param expectedSessionId the session the caller is acting for, read when its callback began.
+     * @return null once that session has ended. The teardown writes [State.DISCONNECTED], then
+     * removes every participant it finds under this monitor, so a participant created afterwards
+     * would outlive the session; and one created for an older session after the next began would
+     * show up in the wrong session.
      */
     @Synchronized
     private fun getOrCreateRemoteParticipant(
         identity: Participant.Identity,
         info: LivekitModels.ParticipantInfo,
+        expectedSessionId: Long,
     ): RemoteParticipant? {
-        if (state == State.DISCONNECTED) {
-            LKLog.d { "Ignoring participant ${identity.value}: the room is disconnected." }
+        if (!isCurrentSession(expectedSessionId)) {
+            LKLog.d { "Ignoring participant ${identity.value}: its session has ended." }
             return null
         }
         var participant = remoteParticipants[identity]
@@ -1145,6 +1298,8 @@ constructor(
         }
 
         participant = remoteParticipantFactory.create(info)
+        // Before updateFromInfo posts the participant's first events, which carry it.
+        participant.sessionId = expectedSessionId
         participant.internalListener = this
 
         participant.roomEventsJob = coroutineScope.launch {
@@ -1310,68 +1465,329 @@ constructor(
         engine.reconnect()
     }
 
-    private fun handleDisconnect(reason: DisconnectReason, expectedSwitchJob: Job? = null) {
-        if (state == State.DISCONNECTED) {
+    /**
+     * Tears down session [targetSessionId], or the current one when null, and returns once it is
+     * gone: at once when another call already tore it down, after [awaitTeardown] when another
+     * thread is still tearing it down. Never throws.
+     *
+     * @param expectedSwitchJob set by a switch attempt ending in failure, which must not tear down
+     * the room once a newer switch replaced it.
+     */
+    private fun handleDisconnect(
+        reason: DisconnectReason,
+        targetSessionId: Long? = null,
+        expectedSwitchJob: Job? = null,
+    ) {
+        if (engine.holdsSessionLifecycleLock) {
+            // App code that the engine runs inline while it closes the session: that close reports
+            // the disconnect itself once it is done, and a teardown here would wait for the lock.
+            LKLog.d { "Not tearing down from inside an engine close; that close ends the session." }
             return
         }
-        runBlocking {
-            if (expectedSwitchJob == null) {
-                // Abort any in-flight switch before tearing down, outside the state
-                // lock: the aborted switch's own failure recovery re-enters here and
-                // needs the lock to run to completion.
-                //
-                // Invariant: this join must never run on the switch job's own call
-                // stack (self-join deadlock). Engine listener callbacks that lead
-                // here (e.g. onEngineDisconnected) are dispatched from engine/signal
-                // coroutines, never invoked synchronously from within switchSession;
-                // preserve that when changing engine callback dispatch.
-                switchJob?.let {
-                    it.cancel()
-                    it.join()
-                }
-                // Likewise for an initial connect still in flight. The engine only becomes
-                // closable once its join has returned, so a join response landing after the
-                // close below would otherwise build a live session on a disconnected room.
-                // Same invariant as above: never reached from the connect job's own stack.
-                connectJob?.let {
-                    it.cancel()
-                    it.join()
-                }
+        if (isTearingDownOrDisconnected() || isStale(targetSessionId)) {
+            awaitTeardown(targetSessionId)
+            return
+        }
+        // Held back until the teardown is done: with the flag set, every blocking step would throw
+        // at once and leave the room half torn down.
+        val wasInterrupted = Thread.interrupted()
+        var interruptedMeanwhile = false
+        try {
+            runBlocking {
+                tearDownWhenCurrent(reason, targetSessionId, expectedSwitchJob)
             }
-            stateLock.withLock {
-                if (state == State.DISCONNECTED) {
-                    return@runBlocking
-                }
-                if (expectedSwitchJob != null && switchJob !== expectedSwitchJob) {
-                    // This switch was replaced; its successor owns the room now.
-                    return@runBlocking
-                }
-                networkCallbackManager.unregisterCallback()
-                hasLostConnectivity = false
-                pendingSwitch = false
-                switchJob = null
-                stopMetricsCollection()
-
-                state = State.DISCONNECTED
-                // The peer connections go down before the local tracks are unpublished, so
-                // that cleanup does bookkeeping only. Unpublishing first would remove tracks
-                // and stop transceivers on a live publisher, starting a renegotiation of a
-                // connection that is disposed a moment later.
-                e2eeManager?.dispose()
-                e2eeManager = null
-                cleanupRemoteParticipantsAndRoomInfo()
-                localParticipant.failAllPendingRpcs()
-                engine.close()
-                localParticipant.cleanup()
-
-                localParticipant.dispose()
-
-                // Ensure all observers see the disconnected before closing scope.
-                eventBus.postEvent(RoomEvent.Disconnected(this@Room, null, reason), coroutineScope).join()
-                coroutineScope.cancel()
+        } catch (e: InterruptedException) {
+            interruptedMeanwhile = true
+            LKLog.e(e) { "Interrupted while disconnecting." }
+        } catch (e: Exception) {
+            reportContainedFailure(TEARDOWN_FAILURE_SITE, e) { "Failed to disconnect." }
+        } finally {
+            if (wasInterrupted || interruptedMeanwhile) {
+                Thread.currentThread().interrupt()
             }
         }
     }
+
+    /**
+     * Cancels and joins the attempts of the session to tear down, then tears it down if it is still
+     * current. A connect or switch that started a newer attempt while this waited for [stateLock] has
+     * that attempt cancelled and joined too, outside the lock, before anything is torn down.
+     */
+    private suspend fun tearDownWhenCurrent(
+        reason: DisconnectReason,
+        targetSessionId: Long?,
+        expectedSwitchJob: Job?,
+    ) {
+        var round = 1
+        while (true) {
+            if (expectedSwitchJob == null) {
+                cancelAndJoinInFlight(targetSessionId)
+            }
+            beforeTeardownLock?.invoke()
+            val lastRound = round >= MAX_TEARDOWN_ROUNDS
+            if (!tearDownIfCurrent(reason, targetSessionId, expectedSwitchJob, lastRound)) {
+                break
+            }
+            round++
+        }
+    }
+
+    /**
+     * Cancels and joins the switch and connect attempts of [targetSessionId] (any, when null).
+     * Never under [stateLock]: a caller that is resumed inline from an attempt's completion may
+     * need that lock to unwind.
+     */
+    private suspend fun cancelAndJoinInFlight(targetSessionId: Long?) {
+        // Abort any in-flight switch before tearing down, outside the state
+        // lock: the aborted switch's own failure recovery re-enters here and
+        // needs the lock to run to completion.
+        //
+        // Invariant: this join must never run on the switch job's own call
+        // stack (self-join deadlock). Engine listener callbacks that lead
+        // here (e.g. onEngineDisconnected) are dispatched from engine/signal
+        // coroutines, never invoked synchronously from within switchSession;
+        // preserve that when changing engine callback dispatch.
+        switchAttemptJob?.takeIf { targetSessionId == null || it.sessionId == targetSessionId }?.job?.let {
+            it.cancel()
+            it.join()
+        }
+        // A switch replaced by a newer one may still be tearing the old transport down under
+        // switchMutex, with the engine marked closed: the engine close below would skip that
+        // transport, and release() could free the factory under its peer connections. Every
+        // switch body still holding the mutex was cancelled, by switchRoom or above. Bounded, for
+        // app code that a switch body runs inline and that disconnects from there.
+        try {
+            withDeadline(teardownWaitTimeout) {
+                switchMutex.withLock { }
+            }
+        } catch (e: TimeoutException) {
+            LKLog.w(e) { "A replaced switch is still tearing its connection down; disconnecting anyway." }
+        }
+        // Likewise for an initial connect still in flight. The engine only becomes
+        // closable once its join has returned, so a join response landing after the
+        // close below would otherwise build a live session on a disconnected room.
+        // Same invariant as above: never reached from the connect job's own stack.
+        connectAttemptJob?.takeIf { targetSessionId == null || it.sessionId == targetSessionId }?.job?.let {
+            it.cancel()
+            it.join()
+        }
+    }
+
+    /**
+     * Under [stateLock]: tears the session down if it is still the one to tear down.
+     *
+     * @return true to retry: an attempt of that session started while the caller waited for the
+     * lock, and must be cancelled and joined outside the lock first. False once done, or when there
+     * is nothing to tear down. After [lastRound], tears down regardless.
+     */
+    private suspend fun tearDownIfCurrent(
+        reason: DisconnectReason,
+        targetSessionId: Long?,
+        expectedSwitchJob: Job?,
+        lastRound: Boolean,
+    ): Boolean = stateLock.withLock {
+        if (state == State.DISCONNECTED || isStale(targetSessionId)) {
+            return@withLock false
+        }
+        if (expectedSwitchJob != null && switchAttemptJob?.job !== expectedSwitchJob) {
+            // This switch was replaced; its successor owns the room now.
+            return@withLock false
+        }
+        if (expectedSwitchJob == null && hasRunningAttempt(targetSessionId)) {
+            if (!lastRound) {
+                return@withLock true
+            }
+            LKLog.w { "Tearing down while a connection attempt is still running." }
+        }
+        // Runs to the end even if the waiting thread is interrupted meanwhile.
+        withContext(NonCancellable) {
+            tearDownLocked(reason)
+        }
+        false
+    }
+
+    private fun hasRunningAttempt(targetSessionId: Long?): Boolean =
+        listOfNotNull(switchAttemptJob, connectAttemptJob).any {
+            (targetSessionId == null || it.sessionId == targetSessionId) && !it.job.isCompleted
+        }
+
+    /**
+     * The teardown itself, under [stateLock], on the thread of [handleDisconnect]'s runBlocking. Each
+     * step is contained, so that one that fails cannot skip the ones after it.
+     */
+    private suspend fun tearDownLocked(reason: DisconnectReason) {
+        val teardown = Teardown(sessionId)
+        // Published before DISCONNECTED: whoever sees that state also sees the teardown.
+        activeTeardown = teardown
+        try {
+            runContained("unregister the network callback") { networkCallbackManager.unregisterCallback() }
+            hasLostConnectivity = false
+            pendingSwitch = false
+            switchAttemptJob = null
+            stopMetricsCollection()
+
+            // The value is set before the delegate's side effects run, so a failing side effect
+            // still leaves the room disconnected.
+            runContained("publish the disconnected state") { state = State.DISCONNECTED }
+            // The peer connections go down before the local tracks are unpublished, so
+            // that cleanup does bookkeeping only. Unpublishing first would remove tracks
+            // and stop transceivers on a live publisher, starting a renegotiation of a
+            // connection that is disposed a moment later.
+            runContained("release end-to-end encryption") { e2eeManager?.dispose() }
+            e2eeManager = null
+            runContained("clean up remote participants") { cleanupRemoteParticipantsAndRoomInfo() }
+            runContained("fail pending RPCs") { localParticipant.failAllPendingRpcs() }
+            runContained("close the engine") { engine.close() }
+            runContained("clean up local tracks") { localParticipant.cleanup() }
+            runContained("dispose the local participant") { localParticipant.dispose() }
+        } finally {
+            // Before Disconnected: its collectors may release the room right away.
+            teardown.finish()
+            if (releaseRequested.getAndSet(false)) {
+                releaseResources()
+            }
+        }
+
+        // Ensure all observers see the disconnected before closing scope.
+        eventBus.postEvent(RoomEvent.Disconnected(this@Room, null, reason), coroutineScope).join()
+        coroutineScope.cancel()
+    }
+
+    /**
+     * Runs one step of a teardown or release, so that a step that fails cannot skip the ones after
+     * it. Not for suspending code.
+     */
+    private inline fun runContained(what: String, block: () -> Unit) {
+        try {
+            block()
+        } catch (e: Exception) {
+            reportContainedFailure(TEARDOWN_FAILURE_SITE, e) { "Failed to $what." }
+        }
+    }
+
+    /**
+     * One run of the teardown in [handleDisconnect]. Callers that find the room disconnected wait on
+     * this rather than on [stateLock], which the next connect may take before they do.
+     */
+    private class Teardown(val sessionId: Long) {
+        /** The teardown never leaves this thread: it runs in handleDisconnect's runBlocking. */
+        val thread: Thread = Thread.currentThread()
+        private val released = CountDownLatch(1)
+
+        /** Guarded by this. */
+        private val afterRelease = mutableListOf<() -> Unit>()
+
+        /** Guarded by this. */
+        private var finished = false
+
+        val isDone: Boolean
+            get() = released.count == 0L
+
+        /**
+         * @return false when the teardown did not finish within [timeout], or the wait was
+         * interrupted (the interrupt is kept).
+         */
+        fun await(timeout: Duration): Boolean = try {
+            released.await(timeout.inWholeMilliseconds, TimeUnit.MILLISECONDS)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+
+        /** Runs [action] once the session's resources are released; at once if they already are. */
+        fun runWhenDone(action: () -> Unit) {
+            val runNow = synchronized(this) {
+                if (!finished) {
+                    afterRelease += action
+                }
+                finished
+            }
+            if (runNow) {
+                action()
+            }
+        }
+
+        fun finish() {
+            val actions = synchronized(this) {
+                finished = true
+                afterRelease.toList().also { afterRelease.clear() }
+            }
+            // Waiters first, so that anything an action triggers sees the teardown done. The
+            // actions contain their own failures.
+            released.countDown()
+            actions.forEach { it() }
+        }
+    }
+
+    /** The latest teardown. Written under [stateLock]. */
+    @Volatile
+    private var activeTeardown: Teardown? = null
+
+    /** How long [disconnect] and [release] wait for a teardown running on another thread. */
+    @VisibleForTesting
+    internal var teardownWaitTimeout: Duration = DEFAULT_TEARDOWN_WAIT_TIMEOUT
+
+    /** Whether the calling thread is the main thread, which never waits for a teardown. */
+    @VisibleForTesting
+    internal var isMainThread: () -> Boolean = { Looper.myLooper() == Looper.getMainLooper() }
+
+    /**
+     * Test seam: runs in [handleDisconnect] after the attempts were cancelled and joined, right
+     * before the teardown takes [stateLock].
+     */
+    @VisibleForTesting
+    internal var beforeTeardownLock: (() -> Unit)? = null
+
+    /**
+     * Waits until a teardown that another thread is running has released its session, so that a
+     * caller who finds the room [State.DISCONNECTED] does not go on while that is still under way.
+     *
+     * Never waits where that could deadlock or block the UI: on the teardown's own thread (callbacks
+     * it runs inline reach here), on the RTC thread (which the teardown needs), on the main thread,
+     * or inside an engine close (whose lock the teardown needs); and gives up after
+     * [teardownWaitTimeout].
+     *
+     * @param targetSessionId wait only for the teardown of this session; for any when null.
+     * @return true when no such teardown is running anymore.
+     */
+    private fun awaitTeardown(targetSessionId: Long? = null): Boolean {
+        val teardown = activeTeardown ?: return true
+        if (teardown.isDone || (targetSessionId != null && teardown.sessionId != targetSessionId)) {
+            return true
+        }
+        if (!mayWaitHereFor(teardown)) {
+            LKLog.d { "Not waiting on ${Thread.currentThread().name} for the disconnect running on ${teardown.thread.name}." }
+            return false
+        }
+        if (!teardown.await(teardownWaitTimeout)) {
+            LKLog.w { "The disconnect running on ${teardown.thread.name} did not finish within $teardownWaitTimeout." }
+            return false
+        }
+        return true
+    }
+
+    /**
+     * Whether the calling thread may block until [teardown] finishes: not on its own thread, nor on
+     * the RTC thread, nor on the main thread, nor inside an engine close. See [awaitTeardown].
+     */
+    private fun mayWaitHereFor(teardown: Teardown): Boolean {
+        val current = Thread.currentThread()
+        if (teardown.thread === current || current.name.startsWith(RTC_EXECUTOR_THREADNAME_PREFIX)) {
+            return false
+        }
+        return !isMainThread() && !engine.holdsSessionLifecycleLock
+    }
+
+    /** The room is disconnected, or a teardown that ends in that state is under way. */
+    private fun isTearingDownOrDisconnected(): Boolean =
+        state == State.DISCONNECTED || activeTeardown?.isDone == false
+
+    /** Whether [targetSessionId] names a session other than the current one. */
+    private fun isStale(targetSessionId: Long?): Boolean = targetSessionId != null && targetSessionId != sessionId
+
+    /** Whether [expectedSessionId] is still the room's session, and has not begun its teardown. */
+    private fun isCurrentSession(expectedSessionId: Long): Boolean =
+        expectedSessionId == sessionId && state != State.DISCONNECTED
 
     /**
      * Clears per-room state (remote participants, room info, data streams) while
@@ -1609,6 +2025,9 @@ constructor(
      * @suppress
      */
     override fun onUpdateParticipants(updates: List<LivekitModels.ParticipantInfo>) {
+        // The session these updates are for. The signal connection of an ended session can still
+        // deliver a few, and one stalled until the next session began must not add to that one.
+        val updateSessionId = sessionId
         for (info in updates) {
             val participantSid = Participant.Sid(info.sid)
             // LiveKit server doesn't send identity info prior to version 1.5.2 in disconnect updates
@@ -1634,12 +2053,16 @@ constructor(
             if (info.state == LivekitModels.ParticipantInfo.State.DISCONNECTED) {
                 handleParticipantDisconnect(participantIdentity)
             } else {
-                val participant = getOrCreateRemoteParticipant(participantIdentity, info) ?: continue
+                val participant = getOrCreateRemoteParticipant(participantIdentity, info, updateSessionId) ?: continue
                 if (isNewParticipant) {
                     eventBus.postEvent(RoomEvent.ParticipantConnected(this, participant), coroutineScope)
                 } else {
                     participant.updateFromInfo(info)
-                    sidToIdentity[participantSid] = participantIdentity
+                    synchronized(this) {
+                        if (isCurrentSession(updateSessionId)) {
+                            sidToIdentity[participantSid] = participantIdentity
+                        }
+                    }
                 }
             }
         }
@@ -1663,6 +2086,11 @@ constructor(
      * @suppress
      */
     override fun onRoomUpdate(update: LivekitModels.Room) {
+        if (state == State.DISCONNECTED) {
+            // From the signal connection of a session that has ended; its room info is cleared.
+            LKLog.d { "Ignoring a room update: the room is disconnected." }
+            return
+        }
         if (update.sid != null) {
             sid = Sid(update.sid)
         }
@@ -1817,9 +2245,10 @@ constructor(
     /**
      * @suppress
      */
-    override fun onEngineDisconnected(reason: DisconnectReason) {
-        LKLog.v { "engine did disconnect: $reason" }
-        handleDisconnect(reason)
+    override fun onEngineDisconnected(reason: DisconnectReason, sessionId: Long?) {
+        LKLog.v { "engine did disconnect: $reason, session $sessionId" }
+        // Targeted: a late report of an ended session must leave the next one alone.
+        handleDisconnect(reason, targetSessionId = sessionId)
     }
 
     /**
@@ -2039,3 +2468,18 @@ internal fun unpackStreamId(packed: String): Pair<String, String?> {
     }
     return Pair(parts[0], parts[1])
 }
+
+/** How long connect() waits for the coroutines of the previous session to stop. */
+private val PREVIOUS_SESSION_JOIN_TIMEOUT = 1.seconds
+
+/** How long disconnect() and release() wait for a teardown running on another thread. */
+private val DEFAULT_TEARDOWN_WAIT_TIMEOUT = 10.seconds
+
+/**
+ * How often a teardown queued behind a new connect or switch cancels that attempt and tries again,
+ * before it tears down regardless.
+ */
+private const val MAX_TEARDOWN_ROUNDS = 3
+
+/** Where a teardown or release step that failed is reported. */
+private const val TEARDOWN_FAILURE_SITE = "Room.teardown"

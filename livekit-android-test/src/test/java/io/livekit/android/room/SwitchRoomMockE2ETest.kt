@@ -302,9 +302,33 @@ class SwitchRoomMockE2ETest : MockE2ETest() {
         assertEquals("room_c_name", room.name)
     }
 
+    /**
+     * A switch starts a session of its own: RoomSwitching and everything after carry the new id, and
+     * the old room's participants leave with the old one.
+     */
+    @Test
+    fun switchEventsCarryTheirSessions() = runTest {
+        connect()
+        simulateMessageFromServer(TestData.PARTICIPANT_JOIN)
+        advanceUntilIdle()
+        val old = room.sessionId
+        val collector = EventCollector(room.events, coroutineRule.scope)
+
+        assertTrue(switchRoom().isSuccess)
+        val events = collector.stopCollecting()
+
+        assertEquals(old + 1, room.sessionId)
+        assertEquals(old, events.filterIsInstance<RoomEvent.ParticipantDisconnected>().single().sessionId)
+        assertEquals(old + 1, events.filterIsInstance<RoomEvent.RoomSwitching>().single().sessionId)
+        assertEquals(old + 1, events.filterIsInstance<RoomEvent.RoomSwitched>().single().sessionId)
+        assertEquals(old + 1, room.remoteParticipants.values.single().sessionId)
+    }
+
     @Test
     fun switchRoomFailureDisconnects() = runTest {
         connect()
+        val connectedSession = room.sessionId
+        val collector = EventCollector(room.events, coroutineRule.scope)
 
         val job = launchSwitch()
         testScheduler.advanceTimeBy(1000)
@@ -315,6 +339,11 @@ class SwitchRoomMockE2ETest : MockE2ETest() {
 
         assertTrue(switchResult!!.isFailure)
         assertEquals(Room.State.DISCONNECTED, room.state)
+        // The teardown ends the session the switch started.
+        assertEquals(
+            connectedSession + 1,
+            collector.stopCollecting().filterIsInstance<RoomEvent.Disconnected>().single().sessionId,
+        )
 
         // Recovery via a fresh connect must work.
         connect()

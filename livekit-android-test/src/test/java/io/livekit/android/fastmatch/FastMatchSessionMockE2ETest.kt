@@ -16,6 +16,9 @@
 
 package io.livekit.android.fastmatch
 
+import io.livekit.android.events.BroadcastEventBus
+import io.livekit.android.events.DisconnectReason
+import io.livekit.android.events.RoomEvent
 import io.livekit.android.room.Room
 import io.livekit.android.test.MockE2ETest
 import io.livekit.android.test.mock.MockMediaStream
@@ -301,5 +304,40 @@ class FastMatchSessionMockE2ETest : MockE2ETest() {
         // Next match after a leave goes through connect() again.
         val result = joinFirstMatch()
         assertTrue(result.isSuccess)
+    }
+
+    /**
+     * Room events reach the session late. A Disconnected of a session that has ended since must not
+     * end the match of the next one.
+     */
+    @Test
+    fun lateDisconnectedOfAnEndedSessionDoesNotEndTheNextMatch() = runTest {
+        startCollectors()
+        joinFirstMatch()
+        simulateMessageFromServer(TestData.PARTICIPANT_JOIN)
+        advanceUntilIdle()
+        // Built while the first session is current; delivered once the next one has a match.
+        val lateDisconnected = RoomEvent.Disconnected(room, null, DisconnectReason.CLIENT_INITIATED)
+        session.leaveMatch()
+        advanceUntilIdle()
+        assertTrue(joinFirstMatch().isSuccess)
+        simulateMessageFromServer(TestData.PARTICIPANT_JOIN)
+        advanceUntilIdle()
+        assertEquals(FastMatchState.IN_MATCH, session.state.value)
+        val matchesEnded = collectedEvents.count { it is FastMatchEvent.MatchEnded }
+
+        room.postEventForTest(lateDisconnected)
+        advanceUntilIdle()
+
+        assertEquals(FastMatchState.IN_MATCH, session.state.value)
+        assertEquals(matchesEnded, collectedEvents.count { it is FastMatchEvent.MatchEnded })
+    }
+
+    /** Posts [event] as the room would. */
+    private fun Room.postEventForTest(event: RoomEvent) {
+        val field = Room::class.java.getDeclaredField("eventBus")
+        field.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        (field.get(this) as BroadcastEventBus<RoomEvent>).tryPostEvent(event)
     }
 }

@@ -21,6 +21,8 @@ import io.livekit.android.ConnectOptions
 import io.livekit.android.RoomOptions
 import io.livekit.android.events.DisconnectReason
 import io.livekit.android.events.RoomEvent
+import io.livekit.android.room.network.ReconnectContext
+import io.livekit.android.room.network.ReconnectPolicy
 import io.livekit.android.room.track.TrackException
 import io.livekit.android.test.MockE2ETest
 import io.livekit.android.test.events.EventCollector
@@ -65,6 +67,7 @@ import org.robolectric.RobolectricTestRunner
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
+import kotlin.time.Duration
 
 @ExperimentalCoroutinesApi
 @RunWith(RobolectricTestRunner::class)
@@ -236,7 +239,7 @@ class RTCEngineMockE2ETest : MockE2ETest() {
         connect()
         val failure = IllegalStateException("Disconnect report failed")
         rtcEngine.listener = object : RTCEngine.Listener by room {
-            override fun onEngineDisconnected(reason: DisconnectReason) {
+            override fun onEngineDisconnected(reason: DisconnectReason, sessionId: Long?) {
                 throw failure
             }
         }
@@ -252,6 +255,62 @@ class RTCEngineMockE2ETest : MockE2ETest() {
 
         assertTrue(rtcEngine.isClosed)
         assertSame(failure, sdkFailures.failures.single().second)
+    }
+
+    /**
+     * Records the engine's reports to the room, and passes them on.
+     */
+    private fun recordEngineDisconnects(): MutableList<Pair<DisconnectReason, Long?>> {
+        val reported = mutableListOf<Pair<DisconnectReason, Long?>>()
+        val room = room
+        rtcEngine.listener = object : RTCEngine.Listener by room {
+            override fun onEngineDisconnected(reason: DisconnectReason, sessionId: Long?) {
+                synchronized(reported) { reported += reason to sessionId }
+                room.onEngineDisconnected(reason, sessionId)
+            }
+        }
+        return reported
+    }
+
+    /**
+     * A server Leave reports the room session it ended, so that a report arriving late cannot end the
+     * next one.
+     */
+    @Test
+    fun serverLeaveReportsTheSessionItEnded() = runTest {
+        connect()
+        val reported = recordEngineDisconnects()
+
+        rtcEngine.onLeave(
+            with(LivekitRtc.LeaveRequest.newBuilder()) {
+                action = LivekitRtc.LeaveRequest.Action.DISCONNECT
+                reason = LivekitModels.DisconnectReason.SERVER_SHUTDOWN
+                build()
+            },
+        )
+
+        assertEquals(listOf<Pair<DisconnectReason, Long?>>(DisconnectReason.SERVER_SHUTDOWN to room.sessionId), reported)
+        assertEquals(Room.State.DISCONNECTED, room.state)
+    }
+
+    /**
+     * A reconnect that gives up reports the room session it ended.
+     */
+    @Test
+    fun reconnectGiveUpReportsTheSessionItEnded() = runTest {
+        connect()
+        room.reconnectPolicy = object : ReconnectPolicy {
+            override fun getNextRetryDelay(context: ReconnectContext): Duration? = null
+        }
+        val reported = recordEngineDisconnects()
+
+        // The reconnect job runs on this thread and gives up at once.
+        val reconnecting = thread(name = "reconnect-runner") { disconnectPeerConnection() }
+        reconnecting.join(5_000)
+
+        assertFalse(reconnecting.isAlive)
+        assertEquals(listOf<Pair<DisconnectReason, Long?>>(DisconnectReason.UNKNOWN_REASON to room.sessionId), reported)
+        assertEquals(Room.State.DISCONNECTED, room.state)
     }
 
     @Test

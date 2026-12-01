@@ -115,7 +115,6 @@
     <ID>UnsafeCallOnNullableType:RTCEngine.kt$RTCEngine$subscriber!!</ID>
     <ID>UnsafeCallOnNullableType:RTCEngine.kt$RTCEngine$url!!</ID>
     <ID>UnsafeCallOnNullableType:RTCModule.kt$RTCModule$executeBlockingOnRTCThread(LibWebrtcInitializationThreadToken) { val peerConnectionFactory = PeerConnectionFactory.builder() .setAudioDeviceModule(audioDeviceModule) .setAudioProcessingFactory(audioProcessingFactory) .setVideoEncoderFactory(videoEncoderFactory) .setVideoDecoderFactory(videoDecoderFactory) .apply { if (peerConnectionFactoryOptions != null) { setOptions(peerConnectionFactoryOptions) } } .createPeerConnectionFactory() return@executeBlockingOnRTCThread PeerConnectionFactoryManager(peerConnectionFactory) .apply { memoryManager.registerClosable { executeOnRTCThread(RTCThreadTokenImpl(this)) { dispose() } } } }!!</ID>
-    <ID>UnsafeCallOnNullableType:Room.kt$Room$e2eeManager!!</ID>
     <ID>UnsafeCallOnNullableType:Room.kt$Room$publication.track!!</ID>
     <ID>UnsafeCallOnNullableType:SimulcastVideoEncoderFactoryWrapper.kt$SimulcastVideoEncoderFactoryWrapper.StreamEncoderWrapper$streamSettings!!</ID>
     <ID>UnsafeCallOnNullableType:TextureViewRenderer.kt$TextureViewRenderer$rendererEvents!!</ID>

@@ -262,6 +262,20 @@ internal constructor(
     internal val isPublishable: Boolean
         get() = !isClosed && publisher != null
 
+    /**
+     * Whether peer connections are still up. After a close, true means it could not release them:
+     * they may still use the peer connection factory and record audio, so neither may be released.
+     */
+    internal val hasLiveTransport: Boolean
+        get() = publisher != null || subscriber != null
+
+    /**
+     * The Room session the open engine session belongs to, reported with
+     * [Listener.onEngineDisconnected]. Written under [sessionLifecycleLock].
+     */
+    @Volatile
+    private var ownerSessionId: Long? = null
+
     @Volatile
     private var hasPublished = false
 
@@ -303,15 +317,30 @@ internal constructor(
      */
     private val selfClosingJob = ThreadLocal<Job?>()
 
+    /**
+     * Whether this thread is inside a [close] or another step that holds the session lock. Code the
+     * engine runs inline from there (an app's publish it aborts, resumed on this thread) must not
+     * wait for a teardown: that teardown may need the lock.
+     */
+    internal val holdsSessionLifecycleLock: Boolean
+        get() = sessionLifecycleLock.isHeldByCurrentThread
+
     init {
         client.listener = this
     }
 
+    /**
+     * Joins a new session.
+     *
+     * @param ownerSessionId the Room session this engine session belongs to; reported back with
+     * [Listener.onEngineDisconnected] when the engine ends the session by itself.
+     */
     suspend fun join(
         url: String,
         token: String,
         options: ConnectOptions,
         roomOptions: RoomOptions,
+        ownerSessionId: Long? = null,
     ): JoinResponse {
         if (publisher != null || subscriber != null) {
             // A previous attempt was abandoned after it had built its peer connections. They
@@ -322,6 +351,7 @@ internal constructor(
         withSessionLifecycle {
             coroutineScope.close()
             coroutineScope = newSessionScope()
+            this.ownerSessionId = ownerSessionId
             sessionUrl = url
             sessionToken = token
             connectOptions = options
@@ -399,12 +429,15 @@ internal constructor(
      * signal socket) and joins a new session with the given credentials, without
      * passing through the DISCONNECTED state. Local track objects are untouched;
      * the caller is responsible for republishing them.
+     *
+     * @param ownerSessionId the Room session the new engine session belongs to, as for [join].
      */
     internal suspend fun switchSession(
         url: String,
         token: String,
         options: ConnectOptions,
         roomOptions: RoomOptions,
+        ownerSessionId: Long? = null,
     ): JoinResponse {
         LKLog.v { "Switching session to new room" }
         // Suppress reconnect attempts while the old transport is torn down, and wait
@@ -415,9 +448,11 @@ internal constructor(
         val reconnectJob = reconnectingJob
         reconnectJob?.cancel()
         // Under the lock: a close() in progress finishes first, and one arriving later finds the
-        // session closed.
+        // session closed. From here on the engine belongs to the new session: a close that wins
+        // the lock first reports the old one.
         withSessionLifecycle {
             isClosed = true
+            this.ownerSessionId = ownerSessionId
         }
         try {
             // Before anything unwinds, the reconnect job's republish included: publish cleanup
@@ -674,31 +709,42 @@ internal constructor(
      * @return whether this call closed the session. False when it was already closed, in which
      * case whoever closed it is the one to report the disconnect.
      */
-    fun close(reason: String = "Normal Closure"): Boolean = closeSession(reason)
+    fun close(reason: String = "Normal Closure"): Boolean = closeSession(reason) != null
+
+    /**
+     * A session that [closeSession] closed.
+     *
+     * @property ownerSessionId the Room session it belonged to, see [join].
+     */
+    internal class ClosedSession(val ownerSessionId: Long?)
 
     /**
      * The body of [close]. When called by the reconnect job giving up ([selfClosingJob] set), it
      * closes only the session the job belongs to, and backs off from a close() already under way.
+     *
+     * @return the session this call closed, even when a later step of its teardown failed; null
+     * when it closed nothing.
      */
-    internal fun closeSession(reason: String): Boolean {
+    internal fun closeSession(reason: String): ClosedSession? {
         // Held back until the teardown is done: with the flag set, every blocking step below would
         // throw at once and leave the session half closed.
         val wasInterrupted = Thread.interrupted()
         try {
             val self = selfClosingJob.get()
             if (!lockSessionLifecycle(self)) {
-                return false
+                return null
             }
             try {
                 if (isClosed) {
-                    return false
+                    return null
                 }
                 if (self != null && !isSessionCoroutine(self)) {
                     // A reconnect job of an earlier session never closes a newer one.
-                    return false
+                    return null
                 }
                 LKLog.v { "Close - $reason" }
                 isClosed = true
+                val closed = ClosedSession(ownerSessionId)
                 val reconnectJob = reconnectingJob
                 reconnectingJob = null
                 // Before anything unwinds: publish cleanup from here on must leave the publisher
@@ -717,7 +763,7 @@ internal constructor(
                 teardownStep("release the transport") { closeResources(reason) }
                 teardownStep("publish DISCONNECTED") { connectionState = ConnectionState.DISCONNECTED }
                 resetReliableState()
-                return true
+                return closed
             } finally {
                 sessionLifecycleLock.unlock()
             }
@@ -1170,9 +1216,8 @@ internal constructor(
         // close() waits for the session's coroutines, which would include the caller.
         selfClosingJob.set(self)
         try {
-            if (closeSession("Failed reconnecting")) {
-                listener?.onEngineDisconnected(DisconnectReason.UNKNOWN_REASON)
-            }
+            val closed = closeSession("Failed reconnecting") ?: return
+            listener?.onEngineDisconnected(DisconnectReason.UNKNOWN_REASON, closed.ownerSessionId)
         } finally {
             selfClosingJob.remove()
         }
@@ -1562,7 +1607,14 @@ internal constructor(
         fun onEngineReconnecting()
         fun onEngineResuming() {}
         fun onEngineResumed() {}
-        fun onEngineDisconnected(reason: DisconnectReason)
+
+        /**
+         * The engine ended a session by itself (a server Leave, a reconnect that gave up).
+         *
+         * @param sessionId the Room session it belonged to, as passed to [join] or
+         * [switchSession]; null when unknown.
+         */
+        fun onEngineDisconnected(reason: DisconnectReason, sessionId: Long? = null)
         fun onFailToConnect(error: Throwable)
         fun onJoinResponse(response: JoinResponse)
         fun onAddTrack(receiver: RtpReceiver, track: MediaStreamTrack, streams: Array<out MediaStream>)
@@ -1795,15 +1847,14 @@ internal constructor(
             else -> {
                 // An engine that is already closed is being torn down or switched by someone
                 // else; a late Leave from the session it is leaving must not disconnect them.
-                if (close()) {
-                    val disconnectReason = leave.reason.convert()
-                    // The session is closed either way. A failed report must not reach whatever
-                    // delivered the Leave: the signal collector, or OkHttp's reader thread.
-                    try {
-                        listener?.onEngineDisconnected(disconnectReason)
-                    } catch (e: Exception) {
-                        reportContainedFailure("RTCEngine.onLeave", e) { "Failed to report the server's Leave." }
-                    }
+                val closed = closeSession("Normal Closure") ?: return
+                val disconnectReason = leave.reason.convert()
+                // The session is closed either way. A failed report must not reach whatever
+                // delivered the Leave: the signal collector, or OkHttp's reader thread.
+                try {
+                    listener?.onEngineDisconnected(disconnectReason, closed.ownerSessionId)
+                } catch (e: Exception) {
+                    reportContainedFailure("RTCEngine.onLeave", e) { "Failed to report the server's Leave." }
                 }
             }
         }

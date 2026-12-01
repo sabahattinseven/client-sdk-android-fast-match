@@ -34,6 +34,24 @@ import livekit.LivekitModels
 
 sealed class RoomEvent(val room: Room) : Event() {
 
+    private val createdInSession: Long = room.sessionId
+
+    /**
+     * The [Room.sessionId] of the session this event belongs to.
+     *
+     * Events are delivered asynchronously, so an event of a session that has already ended can
+     * arrive after the next [Room.connect] or [Room.switchRoom] has started; compare this with
+     * [Room.sessionId] to tell. Events about a remote participant and its tracks belong to that
+     * participant's session ([RemoteParticipant.sessionId]), the others to the session current when
+     * they happened. [RoomSwitching] belongs to the session being switched to.
+     */
+    val sessionId: Long
+        get() = (sessionParticipant as? RemoteParticipant)?.sessionId ?: createdInSession
+
+    /** The participant whose session this event belongs to, when it is about one. */
+    internal open val sessionParticipant: Participant?
+        get() = null
+
     /**
      * Connected to Room
      */
@@ -70,6 +88,10 @@ sealed class RoomEvent(val room: Room) : Event() {
 
     /**
      * Disconnected from room
+     *
+     * Posted once the session's connection, remote participants and local publications have been
+     * released. Delivered asynchronously like every event, so it can arrive after a new
+     * [Room.connect] has started; [sessionId] tells which session ended.
      */
     class Disconnected(room: Room, val error: Exception?, val reason: DisconnectReason) : RoomEvent(room)
 
@@ -77,12 +99,18 @@ sealed class RoomEvent(val room: Room) : Event() {
      * When a [RemoteParticipant] joins after the local participant. It will not emit events
      * for participants that are already in the room
      */
-    class ParticipantConnected(room: Room, val participant: RemoteParticipant) : RoomEvent(room)
+    class ParticipantConnected(room: Room, val participant: RemoteParticipant) : RoomEvent(room) {
+        override val sessionParticipant: Participant?
+            get() = participant
+    }
 
     /**
      * When a [RemoteParticipant] leaves after the local participant has joined.
      */
-    class ParticipantDisconnected(room: Room, val participant: RemoteParticipant) : RoomEvent(room)
+    class ParticipantDisconnected(room: Room, val participant: RemoteParticipant) : RoomEvent(room) {
+        override val sessionParticipant: Participant?
+            get() = participant
+    }
 
     /**
      * Active speakers changed. List of speakers are ordered by their audio level. loudest
@@ -106,7 +134,10 @@ sealed class RoomEvent(val room: Room) : Event() {
         room: Room,
         val participant: Participant,
         val prevMetadata: String?,
-    ) : RoomEvent(room)
+    ) : RoomEvent(room) {
+        override val sessionParticipant: Participant?
+            get() = participant
+    }
 
     /**
      * When a participant's attributes are changed, fired for all participants
@@ -122,13 +153,19 @@ sealed class RoomEvent(val room: Room) : Event() {
          * The old attributes prior to change.
          */
         val oldAttributes: Map<String, String>,
-    ) : RoomEvent(room)
+    ) : RoomEvent(room) {
+        override val sessionParticipant: Participant?
+            get() = participant
+    }
 
     class ParticipantNameChanged(
         room: Room,
         val participant: Participant,
         val name: String?,
-    ) : RoomEvent(room)
+    ) : RoomEvent(room) {
+        override val sessionParticipant: Participant?
+            get() = participant
+    }
 
     /**
      * The participant was muted.
@@ -136,7 +173,10 @@ sealed class RoomEvent(val room: Room) : Event() {
      * For the local participant, the callback will be called if setMute was called on the
      * [LocalTrackPublication], or if the server has requested the participant to be muted
      */
-    class TrackMuted(room: Room, val publication: TrackPublication, val participant: Participant) : RoomEvent(room)
+    class TrackMuted(room: Room, val publication: TrackPublication, val participant: Participant) : RoomEvent(room) {
+        override val sessionParticipant: Participant?
+            get() = participant
+    }
 
     /**
      * The participant was unmuted.
@@ -144,7 +184,10 @@ sealed class RoomEvent(val room: Room) : Event() {
      * For the local participant, the callback will be called if setMute was called on the
      * [LocalTrackPublication], or if the server has requested the participant to be muted
      */
-    class TrackUnmuted(room: Room, val publication: TrackPublication, val participant: Participant) : RoomEvent(room)
+    class TrackUnmuted(room: Room, val publication: TrackPublication, val participant: Participant) : RoomEvent(room) {
+        override val sessionParticipant: Participant?
+            get() = participant
+    }
 
     /**
      * Fired when the first remote participant has subscribed to the localParticipant's track
@@ -155,7 +198,10 @@ sealed class RoomEvent(val room: Room) : Event() {
      * When a new track is published to room after the local participant has joined. It will
      * not fire for tracks that are already published
      */
-    class TrackPublished(room: Room, val publication: TrackPublication, val participant: Participant) : RoomEvent(room)
+    class TrackPublished(room: Room, val publication: TrackPublication, val participant: Participant) : RoomEvent(room) {
+        override val sessionParticipant: Participant?
+            get() = participant
+    }
 
     /**
      * Error had occurred while publishing a track, for LocalParticipant only
@@ -176,7 +222,10 @@ sealed class RoomEvent(val room: Room) : Event() {
      * A [Participant] has unpublished a track
      */
     class TrackUnpublished(room: Room, val publication: TrackPublication, val participant: Participant) :
-        RoomEvent(room)
+        RoomEvent(room) {
+        override val sessionParticipant: Participant?
+            get() = participant
+    }
 
     /**
      * The [LocalParticipant] has subscribed to a new track. This event will always fire as
@@ -187,7 +236,10 @@ sealed class RoomEvent(val room: Room) : Event() {
         val track: Track,
         val publication: TrackPublication,
         val participant: RemoteParticipant,
-    ) : RoomEvent(room)
+    ) : RoomEvent(room) {
+        override val sessionParticipant: Participant?
+            get() = participant
+    }
 
     /**
      * Could not subscribe to a track
@@ -197,7 +249,10 @@ sealed class RoomEvent(val room: Room) : Event() {
         val sid: String,
         val exception: Exception,
         val participant: RemoteParticipant,
-    ) : RoomEvent(room)
+    ) : RoomEvent(room) {
+        override val sessionParticipant: Participant?
+            get() = participant
+    }
 
     /**
      * A subscribed track is no longer available. Clients should listen to this event and ensure
@@ -208,7 +263,10 @@ sealed class RoomEvent(val room: Room) : Event() {
         val track: Track,
         val publications: TrackPublication,
         val participant: RemoteParticipant,
-    ) : RoomEvent(room)
+    ) : RoomEvent(room) {
+        override val sessionParticipant: Participant?
+            get() = participant
+    }
 
     /**
      * A track's stream state has changed.
@@ -227,7 +285,10 @@ sealed class RoomEvent(val room: Room) : Event() {
         val participant: RemoteParticipant,
         val trackPublication: RemoteTrackPublication,
         val subscriptionAllowed: Boolean,
-    ) : RoomEvent(room)
+    ) : RoomEvent(room) {
+        override val sessionParticipant: Participant?
+            get() = participant
+    }
 
     /**
      * Received data published by another participant
@@ -242,7 +303,10 @@ sealed class RoomEvent(val room: Room) : Event() {
         val topic: String?,
         val encryptionType: LivekitModels.Encryption.Type,
     ) :
-        RoomEvent(room)
+        RoomEvent(room) {
+        override val sessionParticipant: Participant?
+            get() = participant
+    }
 
     /**
      * The connection quality for a participant has changed.
@@ -251,7 +315,10 @@ sealed class RoomEvent(val room: Room) : Event() {
      * @param quality the new connection quality
      */
     class ConnectionQualityChanged(room: Room, val participant: Participant, val quality: ConnectionQuality) :
-        RoomEvent(room)
+        RoomEvent(room) {
+        override val sessionParticipant: Participant?
+            get() = participant
+    }
 
     class FailedToConnect(room: Room, val error: Throwable) : RoomEvent(room)
 
@@ -265,7 +332,10 @@ sealed class RoomEvent(val room: Room) : Event() {
         val participant: Participant,
         val newPermissions: ParticipantPermission?,
         val oldPermissions: ParticipantPermission?,
-    ) : RoomEvent(room)
+    ) : RoomEvent(room) {
+        override val sessionParticipant: Participant?
+            get() = participant
+    }
 
     /**
      * The recording of a room has started/stopped.
@@ -281,7 +351,10 @@ sealed class RoomEvent(val room: Room) : Event() {
         val publication: TrackPublication,
         val participant: Participant,
         var state: E2EEState,
-    ) : RoomEvent(room)
+    ) : RoomEvent(room) {
+        override val sessionParticipant: Participant?
+            get() = participant
+    }
 
     @Beta
     class TranscriptionReceived(
@@ -298,7 +371,10 @@ sealed class RoomEvent(val room: Room) : Event() {
          * The applicable track publication these transcriptions apply to.
          */
         val publication: TrackPublication?,
-    ) : RoomEvent(room)
+    ) : RoomEvent(room) {
+        override val sessionParticipant: Participant?
+            get() = participant
+    }
 
     /**
      * The state for a participant has changed.
@@ -308,7 +384,10 @@ sealed class RoomEvent(val room: Room) : Event() {
         val participant: Participant,
         val newState: Participant.State,
         val oldState: Participant.State,
-    ) : RoomEvent(room)
+    ) : RoomEvent(room) {
+        override val sessionParticipant: Participant?
+            get() = participant
+    }
 }
 
 enum class DisconnectReason {

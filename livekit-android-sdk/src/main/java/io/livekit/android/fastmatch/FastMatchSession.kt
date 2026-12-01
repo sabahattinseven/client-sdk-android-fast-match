@@ -422,7 +422,9 @@ class FastMatchSession internal constructor(
      * matchmaker searches for the next match).
      *
      * Blocks until the connection is torn down, typically a few hundred milliseconds and
-     * longer on a struggling device, so call it off the main thread.
+     * longer on a struggling device, so call it off the main thread. When the match is already
+     * ending on another thread (the server ended it, for example), waits up to 10 seconds for
+     * that to finish, see [Room.disconnect].
      */
     fun leaveMatch() {
         room.disconnect()
@@ -432,7 +434,8 @@ class FastMatchSession internal constructor(
      * Ends the session and releases all resources, including the camera, mic and
      * audio session. The session is unusable afterwards.
      *
-     * Blocks like [leaveMatch], so call it off the main thread.
+     * Blocks like [leaveMatch], so call it off the main thread. Shared resources are released
+     * only once the connection is torn down, see [Room.release].
      */
     fun end() {
         if (stateFlow.value == FastMatchState.ENDED) {
@@ -468,7 +471,7 @@ class FastMatchSession internal constructor(
 
             is RoomEvent.TrackPublicationFailed -> onTrackPublicationFailed(event)
 
-            is RoomEvent.Disconnected -> onRoomDisconnected()
+            is RoomEvent.Disconnected -> onRoomDisconnected(event)
 
             is RoomEvent.DataReceived -> onDataReceived(event)
 
@@ -476,10 +479,13 @@ class FastMatchSession internal constructor(
         }
     }
 
-    private fun onRoomDisconnected() {
+    private fun onRoomDisconnected(event: RoomEvent.Disconnected) {
+        // Events arrive late: by now a newer join may be under way, and neither its match nor its
+        // state is this event's to end.
+        if (event.sessionId != room.sessionId) {
+            return
+        }
         endCurrentMatch(MatchEndReason.DISCONNECTED)
-        // Events arrive late: by now a newer join may be under way, and its state is not this
-        // event's to overwrite.
         if (stateFlow.value != FastMatchState.ENDED && room.state == Room.State.DISCONNECTED) {
             stateFlow.value = FastMatchState.IDLE
         }

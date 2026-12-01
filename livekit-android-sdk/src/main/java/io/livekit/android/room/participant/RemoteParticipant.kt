@@ -89,6 +89,14 @@ class RemoteParticipant(
         ): RemoteParticipant
     }
 
+    /**
+     * The [io.livekit.android.room.Room.sessionId] of the session this participant belongs to.
+     * Events about this participant and its tracks carry it as [RoomEvent.sessionId].
+     */
+    @Volatile
+    var sessionId: Long = 0L
+        internal set
+
     /** Media retries and permission events; closed once the participant has left the room. */
     private val coroutineScope = closeableSdkCoroutineScope("RemoteParticipant", defaultDispatcher)
 

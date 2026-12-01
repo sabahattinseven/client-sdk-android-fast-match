@@ -20,6 +20,7 @@ import android.content.Context
 import android.net.ConnectivityManager.NetworkCallback
 import android.net.Network
 import androidx.test.core.app.ApplicationProvider
+import io.livekit.android.audio.AudioHandler
 import io.livekit.android.audio.NoAudioHandler
 import io.livekit.android.audio.NoopCommunicationWorkaround
 import io.livekit.android.e2ee.E2EEManager
@@ -31,6 +32,7 @@ import io.livekit.android.memory.CloseableManager
 import io.livekit.android.room.datastream.incoming.IncomingDataStreamManagerImpl
 import io.livekit.android.room.network.NetworkCallbackManagerImpl
 import io.livekit.android.room.participant.LocalParticipant
+import io.livekit.android.room.participant.Participant
 import io.livekit.android.test.assert.assertIsClassList
 import io.livekit.android.test.coroutines.TestCoroutineRule
 import io.livekit.android.test.events.EventCollector
@@ -66,6 +68,7 @@ import org.mockito.kotlin.any
 import org.mockito.kotlin.anyOrNull
 import org.mockito.kotlin.doReturn
 import org.mockito.kotlin.doSuspendableAnswer
+import org.mockito.kotlin.doThrow
 import org.mockito.kotlin.stub
 import org.mockito.kotlin.whenever
 import org.robolectric.RobolectricTestRunner
@@ -114,7 +117,11 @@ class RoomTest {
     fun setup() {
         context = ApplicationProvider.getApplicationContext()
         networkCallbackRegistry = MockNetworkCallbackRegistry()
-        room = Room(
+        room = createRoom()
+    }
+
+    private fun createRoom(audioHandler: AudioHandler = NoAudioHandler()): Room {
+        return Room(
             context = context,
             engine = rtcEngine,
             eglBase = eglBase,
@@ -122,7 +129,7 @@ class RoomTest {
             defaultsManager = DefaultsManager(),
             defaultDispatcher = coroutineRule.dispatcher,
             ioDispatcher = coroutineRule.dispatcher,
-            audioHandler = NoAudioHandler(),
+            audioHandler = audioHandler,
             closeableManager = CloseableManager(),
             e2EEManagerFactory = e2EEManagerFactory,
             communicationWorkaround = NoopCommunicationWorkaround(),
@@ -154,7 +161,7 @@ class RoomTest {
 
     suspend fun connect(joinResponse: JoinResponse = TestData.JOIN.join) {
         rtcEngine.stub {
-            onBlocking { rtcEngine.join(any(), any(), anyOrNull(), anyOrNull()) }
+            onBlocking { rtcEngine.join(any(), any(), anyOrNull(), anyOrNull(), anyOrNull()) }
                 .doSuspendableAnswer {
                     room.onJoinResponse(joinResponse)
                     joinResponse
@@ -282,7 +289,7 @@ class RoomTest {
     fun connectFailureResetsStateToDisconnected() = runTest {
         val connectException = RuntimeException("Connection failed")
         rtcEngine.stub {
-            onBlocking { rtcEngine.join(any(), any(), anyOrNull(), anyOrNull()) }
+            onBlocking { rtcEngine.join(any(), any(), anyOrNull(), anyOrNull(), anyOrNull()) }
                 .doSuspendableAnswer {
                     throw connectException
                 }
@@ -324,7 +331,7 @@ class RoomTest {
         var shouldFail = true
 
         rtcEngine.stub {
-            onBlocking { rtcEngine.join(any(), any(), anyOrNull(), anyOrNull()) }
+            onBlocking { rtcEngine.join(any(), any(), anyOrNull(), anyOrNull(), anyOrNull()) }
                 .doSuspendableAnswer {
                     if (shouldFail) {
                         throw connectException
@@ -362,5 +369,62 @@ class RoomTest {
         val roomInfo = TestData.JOIN.join.room
         assertEquals(roomInfo.name, room.name)
         assertEquals(Room.Sid(roomInfo.sid), room.sid)
+    }
+
+    /**
+     * A teardown step that fails, here the app's audio handler, must not keep the rest of the
+     * teardown from running, nor reach the caller of disconnect().
+     */
+    @Test
+    fun throwingAudioHandlerStopStillDisconnects() = runTest {
+        room = createRoom(
+            audioHandler = object : AudioHandler {
+                override fun start() {}
+                override fun stop() {
+                    throw IllegalStateException("Audio handler failed to stop")
+                }
+            },
+        )
+        connect()
+        val eventCollector = EventCollector(room.events, coroutineRule.scope)
+
+        room.disconnect()
+        val events = eventCollector.stopCollecting()
+
+        assertEquals(Room.State.DISCONNECTED, room.state)
+        assertEquals(
+            listOf(DisconnectReason.CLIENT_INITIATED),
+            events.filterIsInstance<RoomEvent.Disconnected>().map { it.reason },
+        )
+        Mockito.verify(rtcEngine).close()
+        Mockito.verify(room.localParticipant).cleanup()
+    }
+
+    /**
+     * A remote participant cleanup that fails part way leaves the rest of its participants behind.
+     * The teardown goes on, and the next connect drops them before its session starts.
+     */
+    @Test
+    fun participantsLeftBehindByAFailedCleanupAreDroppedAtTheNextConnect() = runTest {
+        connect()
+        room.onUpdateParticipants(listOf(TestData.REMOTE_PARTICIPANT, TestData.REMOTE_PARTICIPANT_B))
+        assertEquals(2, room.remoteParticipants.size)
+        doThrow(IllegalStateException("RPC cleanup failed"))
+            .whenever(room.localParticipant)
+            .handleParticipantDisconnect(Participant.Identity(TestData.REMOTE_PARTICIPANT.identity))
+
+        room.disconnect()
+
+        assertEquals(Room.State.DISCONNECTED, room.state)
+        Mockito.verify(rtcEngine).close()
+        assertEquals(
+            setOf(Participant.Identity(TestData.REMOTE_PARTICIPANT_B.identity)),
+            room.remoteParticipants.keys,
+        )
+
+        connect()
+
+        assertTrue(room.remoteParticipants.isEmpty())
+        assertNull(room.getParticipantBySid(TestData.REMOTE_PARTICIPANT_B.sid))
     }
 }
