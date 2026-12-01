@@ -52,6 +52,7 @@ import livekit.org.webrtc.audio.AudioDeviceModule
 import livekit.org.webrtc.audio.AudioProcessingOptionsResult
 import livekit.org.webrtc.audio.JavaAudioDeviceModule
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 import javax.inject.Named
 
 /**
@@ -85,6 +86,9 @@ constructor(
         get() = transceiver?.sender
 
     private val trackSinks = mutableSetOf<AudioTrackSink>()
+
+    // The recorder hold of the publication that carries this track, given back on unpublish.
+    private val recorderHold = AtomicReference<AudioRecorderGate.Hold?>(null)
 
     /**
      * The current capture processing options for this track.
@@ -138,6 +142,19 @@ constructor(
         }
         return recorderGate.enableGuarded(this, options) { super.enabled = true }
     }
+
+    /**
+     * Swaps in the recorder hold of the publication that now carries this track.
+     *
+     * @return the hold it replaces, for the caller to give back.
+     */
+    internal fun replaceRecorderHold(hold: AudioRecorderGate.Hold?): AudioRecorderGate.Hold? = recorderHold.getAndSet(hold)
+
+    /**
+     * The recorder hold of the publication that carries this track, if any.
+     */
+    internal val carriedRecorderHold: AudioRecorderGate.Hold?
+        get() = recorderHold.get()
 
     /**
      * Note: This function relies on us setting
@@ -239,6 +256,7 @@ constructor(
     }
 
     override fun dispose() {
+        replaceRecorderHold(null)?.release()
         synchronized(trackSinks) {
             for (sink in trackSinks) {
                 audioRecordSamplesDispatcher.unregisterSink(sink)

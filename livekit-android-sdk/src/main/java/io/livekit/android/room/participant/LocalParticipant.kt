@@ -26,6 +26,7 @@ import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
 import io.livekit.android.ConnectOptions
+import io.livekit.android.audio.AudioRecorderGate
 import io.livekit.android.audio.ScreenAudioCapturer
 import io.livekit.android.dagger.CapabilitiesGetter
 import io.livekit.android.dagger.InjectionNames
@@ -49,6 +50,7 @@ import io.livekit.android.room.track.LocalScreencastVideoTrack
 import io.livekit.android.room.track.LocalTrackPublication
 import io.livekit.android.room.track.LocalVideoTrack
 import io.livekit.android.room.track.LocalVideoTrackOptions
+import io.livekit.android.room.track.MicrophoneFailure
 import io.livekit.android.room.track.Track
 import io.livekit.android.room.track.TrackException
 import io.livekit.android.room.track.TrackPublication
@@ -526,8 +528,11 @@ internal constructor(
 
         // Publishing makes libwebrtc start recording once the offer is answered. The recorder
         // has to be running by then, see AudioRecorderGate.
-        track.recorderGate.acquire(track, track.options)?.let { failure ->
-            return refuse(failure)
+        val hold = track.recorderGate.acquire(track, track.options).getOrElse { e ->
+            return refuse(
+                e as? TrackException.MicrophoneUnavailableException
+                    ?: TrackException.MicrophoneUnavailableException(MicrophoneFailure.RECORDER_UNAVAILABLE),
+            )
         }
 
         val encodings = listOf(
@@ -539,6 +544,13 @@ internal constructor(
         )
         var publication: LocalTrackPublication? = null
         try {
+            // Starting the recorder can take hundreds of milliseconds. A teardown that began
+            // meanwhile owns the session, and a transport that closed meanwhile may have stopped
+            // the recorder again.
+            currentCoroutineContext().ensureActive()
+            if (!hold.isCurrent || !engine.isPublishable) {
+                return refuse(TrackException.PublishException("Not connected!"))
+            }
             publication = publishTrackImpl(
                 track = track,
                 options = options,
@@ -550,13 +562,16 @@ internal constructor(
                 },
                 encodings = encodings,
                 publishListener = publishListener,
+                recorderHold = hold,
             )
         } catch (e: TrackException.PublishException) {
             LKLog.e(e) { "Error thrown when publishing track:" }
         } finally {
-            // Also reached on cancellation. A concurrent publish may own this same track.
-            if (publication == null && !isTrackPublished(track)) {
-                track.recorderGate.release(track)
+            // Also reached on cancellation. Gives back only this publish's hold, so a concurrent
+            // publish of the same track keeps its own. Once the track is published, its
+            // publication carries the hold, even if the publish failed after that.
+            if (track.carriedRecorderHold !== hold) {
+                hold.abandon()
             }
         }
 
@@ -696,9 +711,11 @@ internal constructor(
     }
 
     /**
+     * @param recorderHold the recorder hold of an audio publish. Its publication carries it.
      * @throws TrackException.PublishException thrown when the publish fails. see [TrackException.PublishException.message] for details.
      * @return true if the track publish was successful.
      */
+    @Suppress("LongParameterList")
     @Throws(TrackException.PublishException::class)
     private suspend fun publishTrackImpl(
         track: Track,
@@ -706,6 +723,7 @@ internal constructor(
         requestConfig: AddTrackRequest.Builder.() -> Unit,
         encodings: List<RtpParameters.Encoding> = emptyList(),
         publishListener: PublishListener? = null,
+        recorderHold: AudioRecorderGate.Hold? = null,
     ): LocalTrackPublication? {
         // A publish cancelled by a teardown (the reconnect or switch job it runs in) must end as a
         // cancellation, never as a reported failure: callers such as republishTracks park on it.
@@ -768,6 +786,13 @@ internal constructor(
             // The session closed since the checks above, while this publish was blocked.
             if (this.engine.publisher == null) {
                 val exception = TrackException.PublishException("publisher is not configured yet!")
+                onPublishFailure(exception)
+                throw exception
+            }
+            // On the legacy path the server answers first, and the transport may have closed
+            // meanwhile, stopping the recorder this publish started.
+            if (recorderHold?.isCurrent == false) {
+                val exception = TrackException.PublishException(STALE_RECORDER_HOLD_MESSAGE)
                 onPublishFailure(exception)
                 throw exception
             }
@@ -860,6 +885,11 @@ internal constructor(
             }
         }
 
+        if (recorderHold?.isCurrent == false) {
+            onPublishFailure(TrackException.PublishException(STALE_RECORDER_HOLD_MESSAGE))
+            return null
+        }
+
         var publication: LocalTrackPublication? = null
         try {
             val trackInfo: TrackInfo?
@@ -908,6 +938,9 @@ internal constructor(
                     options = options,
                 )
                 addTrackPublication(publication)
+                if (track is LocalAudioTrack && recorderHold != null) {
+                    track.replaceRecorderHold(recorderHold)?.takeIf { it !== recorderHold }?.release()
+                }
                 LKLog.v { "add track publication $publication" }
 
                 publishListener?.onPublishSuccess(publication)
@@ -935,6 +968,12 @@ internal constructor(
                         is LocalAudioTrack -> {
                             if (track.transceiver === transceiver) {
                                 track.transceiver = previousTrackTransceiver.takeIf { canRestorePreviousTransceiver }
+                            }
+                            // The sender stays on a publisher that a resume renegotiates, which
+                            // makes native code record for it: keep the recorder until that
+                            // transport closes.
+                            if (!canRestorePreviousTransceiver && !createdTransceiver.publisher.isClosed()) {
+                                recorderHold?.keepForTransport()
                             }
                         }
                     }
@@ -1098,7 +1137,8 @@ internal constructor(
         val sid = publication.sid
         updateTrackPublications { remove(sid) }
 
-        if (engine.connectionState == ConnectionState.CONNECTED) {
+        val detachesSender = engine.connectionState == ConnectionState.CONNECTED
+        if (detachesSender) {
             engine.removeTrack(track.rtcTrack)
 
             // Each publish creates a new transceiver, plus one per backup codec. Removing the
@@ -1120,7 +1160,13 @@ internal constructor(
             track.clearSimulcastCodecs()
         }
         if (track is LocalAudioTrack) {
-            track.recorderGate.release(track)
+            val hold = track.replaceRecorderHold(null)
+            if (!detachesSender && engine.publisher?.isClosed() == false) {
+                // Its sender stays on a publisher that is still open, as in publishTrackImpl.
+                hold?.keepForTransport()
+            } else {
+                hold?.release()
+            }
         }
         if (stopOnUnpublish) {
             track.stop()
@@ -1927,6 +1973,8 @@ internal fun VideoTrackPublishOptions.hasBackupCodec(): Boolean {
 
 private val backupCodecs = listOf(VideoCodec.VP8.codecName, VideoCodec.H264.codecName)
 private fun isBackupCodec(codecName: String) = backupCodecs.contains(codecName)
+
+private const val STALE_RECORDER_HOLD_MESSAGE = "The connection changed while the microphone was starting"
 
 /**
  * Resolves the [Track.Source] a video track is published under: the explicitly requested

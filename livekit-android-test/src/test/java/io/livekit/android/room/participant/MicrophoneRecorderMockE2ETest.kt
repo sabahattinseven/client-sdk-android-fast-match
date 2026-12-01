@@ -17,16 +17,25 @@
 package io.livekit.android.room.participant
 
 import io.livekit.android.events.RoomEvent
+import io.livekit.android.room.ConnectionState
+import io.livekit.android.room.ReconnectType
 import io.livekit.android.room.track.LocalAudioTrack
 import io.livekit.android.room.track.LocalAudioTrackOptions
 import io.livekit.android.room.track.MicrophoneFailure
 import io.livekit.android.room.track.Track
 import io.livekit.android.room.track.TrackException
+import io.livekit.android.room.track.TrackPublication
 import io.livekit.android.test.MockE2ETest
 import io.livekit.android.test.events.EventCollector
+import io.livekit.android.test.mock.SignalRequestHandler
+import io.livekit.android.test.mock.TestData
 import io.livekit.android.test.mock.audio.FakeAudioRecordPrewarmer
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
+import livekit.LivekitRtc
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -53,6 +62,46 @@ class MicrophoneRecorderMockE2ETest : MockE2ETest() {
     }
 
     private fun micPublication() = room.localParticipant.getTrackPublication(Track.Source.MICROPHONE)
+
+    private fun trackPublished(cid: String) = with(LivekitRtc.SignalResponse.newBuilder()) {
+        trackPublished = with(LivekitRtc.TrackPublishedResponse.newBuilder()) {
+            this.cid = cid
+            track = TestData.LOCAL_AUDIO_TRACK
+            build()
+        }
+        build()
+    }
+
+    private val resumeLeave = with(LivekitRtc.SignalResponse.newBuilder()) {
+        leave = with(LivekitRtc.LeaveRequest.newBuilder()) {
+            action = LivekitRtc.LeaveRequest.Action.RESUME
+            build()
+        }
+        build()
+    }
+
+    /**
+     * Keeps the server from answering AddTrack requests, so a publish waits for it with its sender
+     * and its recorder hold in place. Holds on to the first request it swallowed.
+     */
+    private inner class AddTrackSwallower {
+        var held: LivekitRtc.SignalRequest? = null
+            private set
+
+        private val handler: SignalRequestHandler = { request ->
+            request.hasAddTrack().also { swallowed ->
+                if (swallowed && held == null) {
+                    held = request
+                }
+            }
+        }
+
+        fun install() = apply { wsFactory.registerSignalRequestHandler(handler) }
+
+        fun uninstall() = wsFactory.unregisterSignalRequestHandler(handler)
+
+        fun heldCid(): String = checkNotNull(held) { "No AddTrack was sent." }.addTrack.cid
+    }
 
     @Test
     fun enablingTheMicStartsTheRecorderBeforePublishing() = runTest {
@@ -166,5 +215,170 @@ class MicrophoneRecorderMockE2ETest : MockE2ETest() {
 
         assertFalse(recorder.isRecording)
         assertFalse("the recorder stays down after release", track.prewarm())
+    }
+
+    /**
+     * The session ends while the publish starts the recorder (an app disconnect or a server
+     * Leave). The publish is refused, and the recorder it started is not left running for a
+     * session that no longer exists.
+     */
+    @Test
+    fun publishWhoseSessionEndsWhileTheRecorderStartsLeavesNoRecorderRunning() = runTest {
+        connect()
+        val engine = component.rtcEngine()
+        val track = room.localParticipant.createAudioTrack()
+        recorder.onPrewarm = {
+            recorder.onPrewarm = null
+            // On the same thread: the gate's lock is reentrant, so the close runs right here.
+            engine.close()
+        }
+
+        assertFalse(room.localParticipant.publishAudioTrack(track))
+
+        assertFalse(recorder.isRecording)
+    }
+
+    /**
+     * On the legacy path the sender is only added once the server answered the AddTrack. A
+     * transport that closed meanwhile (a full reconnect's teardown) may have stopped the recorder
+     * the publish started, so the publish must not add its sender with that recorder.
+     */
+    @Test
+    fun microphonePublishIsRefusedWhenItsTransportClosedBeforeTheSenderWasAdded() = runTest {
+        connect()
+        room.localParticipant.setEnabledPublishCodecs(emptyList())
+        val addTracks = AddTrackSwallower().install()
+
+        val enabled = async(StandardTestDispatcher(testScheduler)) {
+            room.localParticipant.setMicrophoneEnabled(true)
+        }
+        runCurrent()
+        val cid = addTracks.heldCid()
+        component.audioRecorderGate().onTransportClosed()
+
+        addTracks.uninstall()
+        simulateMessageFromServer(trackPublished(cid))
+        runCurrent()
+
+        assertFalse(enabled.await())
+        assertTrue(getPublisherPeerConnection().transceivers.isEmpty())
+        assertFalse(recorder.isRecording)
+    }
+
+    /**
+     * Two publishes of the same microphone track at once, for example the reconnect's republish
+     * of a parked publication and the app enabling the microphone. The second one fails as a
+     * duplicate; giving back its own hold must leave the first one's in place.
+     */
+    @Test
+    fun concurrentPublishesOfOneMicKeepTheRecorder() = runTest {
+        connect()
+        val addTracks = AddTrackSwallower().install()
+        val mic = room.localParticipant.getOrCreateDefaultAudioTrack()
+
+        val firstPublish = async(StandardTestDispatcher(testScheduler)) {
+            room.localParticipant.publishAudioTrack(mic)
+        }
+        runCurrent()
+        val cid = addTracks.heldCid()
+
+        assertFalse(room.localParticipant.setMicrophoneEnabled(true))
+
+        addTracks.uninstall()
+        simulateMessageFromServer(trackPublished(cid))
+        runCurrent()
+
+        assertTrue(firstPublish.await())
+        assertTrue(recorder.isRecording)
+    }
+
+    /**
+     * A resume Leave fails the pending publish while its sender is already on the publisher. The
+     * rollback leaves that sender alone (the session ended), and the resume that follows keeps
+     * this publisher and renegotiates the sender, which makes native code record for it. So the
+     * recorder must keep running until that transport is gone.
+     */
+    @Test
+    fun publishAbortedWhileItsSenderStaysOnTheResumedPublisherKeepsTheRecorder() = runTest {
+        connect()
+        val addTracks = AddTrackSwallower().install()
+
+        val enabled = async(StandardTestDispatcher(testScheduler)) {
+            room.localParticipant.setMicrophoneEnabled(true)
+        }
+        runCurrent()
+        addTracks.heldCid()
+        val publisher = getPublisherPeerConnection()
+        assertEquals(1, publisher.transceivers.size)
+
+        simulateMessageFromServer(resumeLeave)
+        runCurrent()
+
+        assertFalse(enabled.await())
+        assertEquals("the sender stays attached", 0, publisher.removeTrackCount.get())
+        assertTrue("native code may still record for that sender", recorder.isRecording)
+
+        addTracks.uninstall()
+        room.disconnect()
+
+        assertFalse(recorder.isRecording)
+    }
+
+    /**
+     * An unpublish while the connection resumes cannot detach the sender: it stays on the
+     * publisher the resume keeps and renegotiates. So the recorder keeps running until that
+     * transport is gone, even with a stop pending.
+     */
+    @Test
+    fun unpublishDuringAResumeKeepsTheRecorderForTheSenderLeftBehind() = runTest {
+        room.setReconnectionType(ReconnectType.FORCE_SOFT_RECONNECT)
+        connect()
+        assertTrue(room.localParticipant.setMicrophoneEnabled(true))
+        val track = micPublication()!!.track as LocalAudioTrack
+        // Deferred while the track is published.
+        track.stopPrewarm()
+        disconnectPeerConnection()
+        testScheduler.advanceTimeBy(1000)
+        assertEquals(ConnectionState.RESUMING, component.rtcEngine().connectionState)
+
+        room.localParticipant.unpublishTrack(track)
+
+        assertEquals("the sender stays attached", 0, getPublisherPeerConnection().removeTrackCount.get())
+        assertTrue(recorder.isRecording)
+
+        room.disconnect()
+
+        assertFalse(recorder.isRecording)
+    }
+
+    /**
+     * A publish that throws after its publication was added (here from the app's listener) still
+     * leaves a published track, whose recorder must keep running.
+     */
+    @Test
+    fun publishThatThrowsAfterItsTrackIsPublishedKeepsTheRecorder() = runTest {
+        connect()
+        val track = room.localParticipant.createAudioTrack()
+        val listener = object : LocalParticipant.PublishListener {
+            override fun onPublishSuccess(publication: TrackPublication) {
+                throw IllegalStateException("App listener failed")
+            }
+        }
+
+        val failure = try {
+            room.localParticipant.publishAudioTrack(track, publishListener = listener)
+            null
+        } catch (e: IllegalStateException) {
+            e
+        }
+
+        assertEquals("App listener failed", failure?.message)
+        assertNotNull(micPublication())
+        assertTrue(recorder.isRecording)
+        // The publication still holds the recorder: a stop waits for the unpublish.
+        track.stopPrewarm()
+        assertTrue(recorder.isRecording)
+        room.localParticipant.unpublishTrack(track)
+        assertFalse(recorder.isRecording)
     }
 }

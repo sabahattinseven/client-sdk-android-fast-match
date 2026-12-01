@@ -22,6 +22,7 @@ import io.livekit.android.room.track.TrackException
 import io.livekit.android.util.LKLog
 import java.util.Collections
 import java.util.IdentityHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -44,11 +45,64 @@ class AudioRecorderGate internal constructor(
     private val latencyPrewarmEnabled: Boolean,
     private val hasRecordPermission: () -> Boolean,
 ) {
+    /**
+     * Keeps the recorder running for one publish, on the transport that was current when it was
+     * taken. Every publish takes its own, so concurrent publishes of one track never give back
+     * each other's.
+     */
+    internal inner class Hold(internal val owner: Any, private val generation: Long) {
+        private val givenBack = AtomicBoolean(false)
+
+        @Volatile
+        private var keptForTransport = false
+
+        /**
+         * False once given back, or once the transport this hold was taken for has closed:
+         * native code may have stopped the recorder then, so a publish must not add its sender
+         * with this hold.
+         */
+        val isCurrent: Boolean
+            get() = !givenBack.get() && generation == transportGeneration
+
+        /**
+         * After an unpublish. The recorder stays warm unless a stop was requested meanwhile.
+         */
+        fun release() {
+            if (!keptForTransport && givenBack.compareAndSet(false, true)) {
+                giveBack(this, stopIfUnused = false)
+            }
+        }
+
+        /**
+         * For a publish that did not happen. Also stops the recorder when nothing else holds it.
+         */
+        fun abandon() {
+            if (!keptForTransport && givenBack.compareAndSet(false, true)) {
+                giveBack(this, stopIfUnused = true)
+            }
+        }
+
+        /**
+         * For a publish that failed but left its sender on a publisher that stays open: native
+         * code may still start recording for that sender, so the hold now lasts as long as the
+         * transport does. [release] and [abandon] do nothing from here on; [onTransportClosed]
+         * and [shutdown] drop it like any other hold.
+         */
+        fun keepForTransport() {
+            keptForTransport = true
+        }
+    }
+
     // Guards the fields below and every call into the prewarmer. Never held across a hop to
     // the RTC thread, so it is safe to take from any thread.
     private val lock = ReentrantLock()
 
-    // Tracks that are published, or being published, on a live transport. Native code may start
+    // Bumped by every transport close and by shutdown, which makes every hold taken before it
+    // stale. Written under the lock only.
+    @Volatile
+    private var transportGeneration = 0L
+
+    // The holds of publishes on the current transport, and enable guards. Native code may start
     // recording for any of them at any moment, so the recorder is kept running while one exists.
     private val holders: MutableSet<Any> = Collections.newSetFromMap(IdentityHashMap())
     private var stopPending = false
@@ -72,25 +126,25 @@ class AudioRecorderGate internal constructor(
 
     /**
      * Starts the recorder for [owner], which is about to be published, and keeps it running
-     * until [release] or [onTransportClosed].
+     * until the returned hold is given back or its transport closes.
      *
-     * @return null on success, otherwise why the microphone is unavailable. Nothing is held then.
+     * @return the hold, or a failure holding the [TrackException.MicrophoneUnavailableException]
+     * that says why the microphone is unavailable; nothing is held then. A hold that is not
+     * [Hold.isCurrent] when this returns must be abandoned.
      */
-    fun acquire(owner: Any, options: LocalAudioTrackOptions): TrackException.MicrophoneUnavailableException? {
+    internal fun acquire(owner: Any, options: LocalAudioTrackOptions): Result<Hold> {
         return lock.withLock {
+            // Read before the start: a transport that closes while it runs makes the hold stale.
+            val generation = transportGeneration
             val failure = ensureRecordingLocked(options)
-            if (failure == null) {
-                holders.add(owner)
+            if (failure != null) {
+                return@withLock Result.failure(failure)
             }
-            failure
-        }
-    }
-
-    fun release(owner: Any) {
-        lock.withLock {
-            if (holders.remove(owner) && holders.isEmpty() && stopPending) {
-                stopLocked()
+            val hold = Hold(owner, generation)
+            if (generation == transportGeneration) {
+                holders.add(hold)
             }
+            Result.success(hold)
         }
     }
 
@@ -111,7 +165,7 @@ class AudioRecorderGate internal constructor(
         // lock must never be held across that.
         val guard = Any()
         lock.withLock {
-            if (holders.contains(owner)) {
+            if (holders.any { it is Hold && it.owner === owner }) {
                 ensureRecordingLocked(options)?.let { return it }
             }
             holders.add(guard)
@@ -119,14 +173,18 @@ class AudioRecorderGate internal constructor(
         try {
             enable()
         } finally {
-            release(guard)
+            lock.withLock {
+                if (holders.remove(guard) && holders.isEmpty() && stopPending) {
+                    stopLocked()
+                }
+            }
         }
         return null
     }
 
     /**
      * Stops the recorder if native code is not using it. While a published track still relies
-     * on it the stop is deferred until that track is released.
+     * on it the stop is deferred until that track is released, or its transport closes.
      */
     fun requestStop() {
         lock.withLock {
@@ -140,10 +198,12 @@ class AudioRecorderGate internal constructor(
 
     /**
      * Called once every peer connection is disposed: no track can make native code record
-     * anymore, so a recorder that is still running is only a leftover prewarm.
+     * anymore, so a recorder that is still running is only a leftover prewarm. Every hold taken
+     * so far is stale from here on.
      */
     fun onTransportClosed() {
         lock.withLock {
+            transportGeneration++
             holders.clear()
             if (doctor.onTransportClosed()) {
                 stopLocked()
@@ -157,9 +217,20 @@ class AudioRecorderGate internal constructor(
     fun shutdown() {
         lock.withLock {
             isShutDown = true
+            transportGeneration++
             holders.clear()
             doctor.onShutdown()
             stopLocked()
+        }
+    }
+
+    private fun giveBack(hold: Hold, stopIfUnused: Boolean) {
+        lock.withLock {
+            val wasHeld = holders.remove(hold)
+            val stopWanted = stopIfUnused || (wasHeld && stopPending)
+            if (stopWanted && holders.isEmpty()) {
+                stopLocked()
+            }
         }
     }
 
